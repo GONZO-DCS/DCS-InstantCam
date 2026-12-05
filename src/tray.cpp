@@ -13,6 +13,9 @@
 #include <shlobj.h>
 #include <knownfolders.h>
 #include <commctrl.h>
+#include <tlhelp32.h>
+#include <cstdarg>
+#include <set>
 
 #include <algorithm>
 #include <string>
@@ -20,7 +23,20 @@
 
 #include "compose.h"
 
-#define IC_VERSION L"1.4.2"
+#ifdef IC_KOREA
+#define IC_VERSION L"1.0.1"
+#define IC_NAME L"Korea Instant Cam"
+#define IC_DATA L"Korea Instant Cam"
+#define IC_DLL L"instantcam_korea.dll"
+#define IC_MUTEX L"KoreaInstantCamTray"
+#define IC_HIDDEN L"ICKTrayHidden"
+#else
+#define IC_VERSION L"1.4.5"
+#define IC_NAME L"DCS Instant Cam"
+#define IC_DATA L"InstantCam"
+#define IC_MUTEX L"DCSInstantCamTray"
+#define IC_HIDDEN L"ICTrayHidden"
+#endif
 
 static HINSTANCE g_hinst;
 static std::wstring g_dataDir, g_installDir, g_ini;
@@ -49,6 +65,10 @@ enum
     ID_LOG,
     ID_AUTOSTART,
     ID_EXIT,
+    ID_NAME,
+    ID_ATTACH,
+    ID_REPAIR,
+    ID_ENABLED,
 };
 
 // ---------------------------------------------------------------------------
@@ -70,7 +90,7 @@ static std::wstring IniStr(const wchar_t* sec, const wchar_t* key)
 }
 
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* kRunName = L"DCS Instant Cam";
+static const wchar_t* kRunName = IC_NAME;
 
 static bool AutoStartOn()
 {
@@ -319,7 +339,7 @@ static void SaveCurrent()
 static bool ConfirmDiscard()
 {
     if (!g_ed.dirty) return true;
-    int r = MessageBoxW(g_editor, L"Save the changed caption first?", L"DCS Instant Cam", MB_YESNOCANCEL | MB_ICONQUESTION);
+    int r = MessageBoxW(g_editor, L"Save the changed caption first?", IC_NAME, MB_YESNOCANCEL | MB_ICONQUESTION);
     if (r == IDCANCEL) return false;
     if (r == IDYES) SaveCurrent();
     return true;
@@ -468,7 +488,7 @@ static void OpenEditor()
     RECT r{0, 0, S(1060), S(566)};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, style, FALSE);
-    g_editor = CreateWindowW(L"ICEditor", L"DCS Instant Cam - Edit photo captions", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    g_editor = CreateWindowW(L"ICEditor", IC_NAME L" - Edit photo captions", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_hinst, nullptr);
     ShowWindow(g_editor, SW_SHOW);
     SetForegroundWindow(g_editor);
@@ -488,11 +508,11 @@ static void AddTrayIcon(bool balloon)
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                   GetSystemMetrics(SM_CYSMICON), 0);
-    wcscpy(nid.szTip, L"DCS Instant Cam");
+    wcscpy(nid.szTip, IC_NAME);
     if (balloon)
     {
         nid.uFlags |= NIF_INFO;
-        wcscpy(nid.szInfoTitle, L"DCS Instant Cam");
+        wcscpy(nid.szInfoTitle, IC_NAME);
         wcscpy(nid.szInfo, L"Running in the tray. Right-click the camera icon for settings and the caption editor.");
         nid.dwInfoFlags = NIIF_INFO;
     }
@@ -512,12 +532,18 @@ static void ShowMenu()
 {
     HMENU m = CreatePopupMenu();
     auto chk = [](bool b) { return (UINT)(MF_STRING | (b ? MF_CHECKED : MF_UNCHECKED)); };
-    AppendMenuW(m, MF_STRING | MF_GRAYED, ID_HEADER, L"DCS Instant Cam " IC_VERSION);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, ID_HEADER, IC_NAME L" " IC_VERSION);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, chk(IniInt(L"Camera", L"Enabled", 1) != 0), ID_ENABLED, L"Camera on");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_PHOTOS, L"Open photos folder");
     AppendMenuW(m, MF_STRING, ID_EDITOR, L"Edit photo captions...");
     AppendMenuW(m, MF_STRING, ID_NOTE, L"My note on new photos...");
+    AppendMenuW(m, MF_STRING, ID_NAME, L"My pilot name on photos...");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+#ifdef IC_KOREA
+    AppendMenuW(m, chk(IniInt(L"Game", L"Attach", 1) != 0), ID_ATTACH, L"Flat screen: attach camera to the game");
+#endif
     AppendMenuW(m, chk(IniInt(L"FlatScreen", L"FollowAim", 1) != 0), ID_FOLLOW, L"Flat screen: camera follows aim");
     AppendMenuW(m, chk(IniInt(L"Camera", L"FilmPack", 10) > 0), ID_FILM, L"Film packs (10 shots)");
     AppendMenuW(m, chk(IniInt(L"Photo", L"CaptionDetails", 0) != 0), ID_DETAILS, L"Caption: altitude, speed, heading line");
@@ -531,9 +557,12 @@ static void ShowMenu()
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"All settings (InstantCam.ini)...");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Log file...");
+#ifndef IC_KOREA
+    AppendMenuW(m, MF_STRING, ID_REPAIR, L"Check DCS caption scripts");
+#endif
     AppendMenuW(m, chk(AutoStartOn()), ID_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
+    AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit (also switches the camera off)");
     SetMenuDefaultItem(m, ID_EDITOR, FALSE);
     POINT pt;
     GetCursorPos(&pt);
@@ -542,6 +571,248 @@ static void ShowMenu()
     PostMessageW(g_hidden, WM_NULL, 0, 0);
     DestroyMenu(m);
 }
+
+#ifdef IC_KOREA
+// ---------------------------------------------------------------------------
+// flat screen: load the camera into the game when it starts
+// ---------------------------------------------------------------------------
+static std::set<DWORD> g_attached;
+
+static void TrayLog(const wchar_t* fmt, ...)
+{
+    FILE* f = _wfopen((g_dataDir + L"\\Tray.log").c_str(), L"a, ccs=UTF-8");
+    if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fwprintf(f, L"%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+    va_list ap;
+    va_start(ap, fmt);
+    vfwprintf(f, fmt, ap);
+    va_end(ap);
+    fputwc(L'\n', f);
+    fclose(f);
+}
+
+static bool IsGameExe(const std::wstring& pathIn)
+{
+    std::wstring p = pathIn;
+    for (auto& c : p) c = towlower(c);
+    std::wstring want = IniStr(L"Game", L"PathContains");
+    if (want.empty()) want = L"il2series";
+    for (auto& c : want) c = towlower(c);
+    std::wstring exe = p.substr(p.find_last_of(L"\\/") + 1);
+    return p.find(want) != std::wstring::npos && exe != L"launcher.exe" && exe.find(L"crash") == std::wstring::npos &&
+           exe.find(L"update") == std::wstring::npos && exe.find(L"setup") == std::wstring::npos;
+}
+
+static bool HasVisibleWindow(DWORD pid)
+{
+    struct Ctx { DWORD pid; bool found; } c{pid, false};
+    EnumWindows([](HWND w, LPARAM l) -> BOOL {
+        auto* c = (Ctx*)l;
+        DWORD p = 0;
+        GetWindowThreadProcessId(w, &p);
+        if (p == c->pid && IsWindowVisible(w)) { c->found = true; return FALSE; }
+        return TRUE;
+    }, (LPARAM)&c);
+    return c.found;
+}
+
+static bool InjectInto(DWORD pid)
+{
+    std::wstring dll = g_installDir + L"\\" IC_DLL;
+    // offset of InstantCamAttach inside the DLL
+    HMODULE local = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!local) { TrayLog(L"Could not open %ls", dll.c_str()); return false; }
+    FARPROC fn = GetProcAddress(local, "InstantCamAttach");
+    uintptr_t offset = fn ? (uintptr_t)fn - (uintptr_t)local : 0;
+    FreeLibrary(local);
+    if (!offset) { TrayLog(L"InstantCamAttach not found"); return false; }
+
+    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
+                                  PROCESS_VM_READ, FALSE, pid);
+    if (!proc) { TrayLog(L"OpenProcess(%lu) failed: %lu (is the game running as administrator?)", pid, GetLastError()); return false; }
+    size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+    void* mem = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    bool ok = false;
+    if (mem && WriteProcessMemory(proc, mem, dll.c_str(), bytes, nullptr))
+    {
+        auto loadLib = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+        HANDLE t = CreateRemoteThread(proc, nullptr, 0, loadLib, mem, 0, nullptr);
+        if (t)
+        {
+            WaitForSingleObject(t, 10000);
+            CloseHandle(t);
+            // find where the DLL landed in the game
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            BYTE* base = nullptr;
+            if (snap != INVALID_HANDLE_VALUE)
+            {
+                MODULEENTRY32W me{sizeof(me)};
+                for (BOOL m = Module32FirstW(snap, &me); m; m = Module32NextW(snap, &me))
+                    if (_wcsicmp(me.szExePath, dll.c_str()) == 0) { base = me.modBaseAddr; break; }
+                CloseHandle(snap);
+            }
+            if (base)
+            {
+                HANDLE t2 = CreateRemoteThread(proc, nullptr, 0, (LPTHREAD_START_ROUTINE)(base + offset), nullptr, 0, nullptr);
+                if (t2) { CloseHandle(t2); ok = true; }
+            }
+            else TrayLog(L"The game did not load the camera DLL");
+        }
+        else TrayLog(L"CreateRemoteThread failed: %lu", GetLastError());
+    }
+    if (mem) VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+    CloseHandle(proc);
+    return ok;
+}
+
+static void CheckForGame()
+{
+    if (!IniInt(L"Game", L"Attach", 1)) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    std::set<DWORD> alive;
+    PROCESSENTRY32W pe{sizeof(pe)};
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+    {
+        alive.insert(pe.th32ProcessID);
+        if (g_attached.count(pe.th32ProcessID)) continue;
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!p) continue;
+        wchar_t path[MAX_PATH];
+        DWORD n = MAX_PATH;
+        bool game = QueryFullProcessImageNameW(p, 0, path, &n) && IsGameExe(path);
+        CloseHandle(p);
+        // wait until the game has a window (its graphics are up) before attaching
+        if (game && HasVisibleWindow(pe.th32ProcessID))
+        {
+            g_attached.insert(pe.th32ProcessID);
+            bool ok = InjectInto(pe.th32ProcessID);
+            TrayLog(L"%ls (pid %lu): camera %ls", path, pe.th32ProcessID, ok ? L"attached" : L"NOT attached");
+        }
+    }
+    CloseHandle(snap);
+    for (auto it = g_attached.begin(); it != g_attached.end();)
+        it = alive.count(*it) ? std::next(it) : g_attached.erase(it);
+}
+#endif
+
+#ifndef IC_KOREA
+// ---------------------------------------------------------------------------
+// DCS caption scripts: make sure they are in THIS user's real Saved Games folder
+// (the installer may have used another account, or a moved / OneDrive Saved Games)
+// ---------------------------------------------------------------------------
+static void CamLog(const std::wstring& msg)
+{
+    FILE* f = _wfopen((g_dataDir + L"\\InstantCam.log").c_str(), L"a");
+    if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "%02d:%02d:%02d.%03d Tray: %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, card::Narrow(msg).c_str());
+    fclose(f);
+}
+
+static bool ReadAll(const std::wstring& path, std::string& out)
+{
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    out.clear();
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    fclose(f);
+    return true;
+}
+
+static bool WriteAll(const std::wstring& path, const std::string& data)
+{
+    std::string cur;
+    if (ReadAll(path, cur) && cur == data) return true;  // already up to date
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
+static bool IsDir(const std::wstring& p)
+{
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// Returns a short summary for the menu message box.
+static std::wstring EnsureDcsScripts()
+{
+    PWSTR sg = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &sg))) return L"Could not find Saved Games.";
+    std::wstring saved = sg;
+    CoTaskMemFree(sg);
+
+    // DCS user folders: Saved Games\DCS, DCS.openbeta, ... (the ones DCS itself created have a Config folder)
+    std::vector<std::wstring> dirs;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((saved + L"\\DCS*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            std::wstring d = saved + L"\\" + fd.cFileName;
+            if (IsDir(d + L"\\Config") || IsDir(d + L"\\Scripts")) dirs.push_back(d);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (dirs.empty())
+    {
+        dirs.push_back(saved + L"\\DCS");
+        CamLog(L"No DCS folder in " + saved + L" yet - preparing Saved Games\\DCS");
+    }
+
+    std::string exportSrc, hookSrc;
+    if (!ReadAll(g_installDir + L"\\InstantCamExport.lua", exportSrc) || !ReadAll(g_installDir + L"\\InstantCamHook.lua", hookSrc))
+    {
+        CamLog(L"Caption scripts missing in " + g_installDir + L" - reinstall");
+        return L"Caption script files are missing from the install folder. Please reinstall.";
+    }
+    std::string inst = card::Narrow(g_installDir);
+    for (size_t p; (p = hookSrc.find("%INSTDIR%")) != std::string::npos;) hookSrc.replace(p, 9, inst);
+
+    const std::string line = "local lfs=require('lfs'); dofile(lfs.writedir()..'Scripts/InstantCam/InstantCamExport.lua') -- DCS Instant Cam";
+    std::wstring summary;
+    for (auto& d : dirs)
+    {
+        std::wstring scripts = d + L"\\Scripts";
+        CreateDirectoryW(d.c_str(), nullptr);
+        CreateDirectoryW(scripts.c_str(), nullptr);
+        CreateDirectoryW((scripts + L"\\InstantCam").c_str(), nullptr);
+        CreateDirectoryW((scripts + L"\\Hooks").c_str(), nullptr);
+        bool okE = WriteAll(scripts + L"\\InstantCam\\InstantCamExport.lua", exportSrc);
+        bool okH = WriteAll(scripts + L"\\Hooks\\InstantCamHook.lua", hookSrc);
+
+        std::wstring exp = scripts + L"\\Export.lua";
+        std::string cur;
+        const wchar_t* expState = L"ok";
+        bool have = ReadAll(exp, cur);
+        if (!have || cur.find("InstantCamExport.lua") == std::string::npos)
+        {
+            if (have) CopyFileW(exp.c_str(), (exp + L".instantcam.bak").c_str(), FALSE);
+            std::string add = cur;
+            if (!add.empty() && add.back() != '\n') add += "\r\n";
+            add += line + "\r\n";
+            FILE* f = _wfopen(exp.c_str(), L"wb");
+            bool ok = f && fwrite(add.data(), 1, add.size(), f) == add.size();
+            if (f) fclose(f);
+            expState = ok ? (have ? L"line added" : L"created") : L"COULD NOT WRITE";
+        }
+        CamLog(d + L": hook " + (okH ? L"ok" : L"COULD NOT WRITE") + L", export script " + (okE ? L"ok" : L"COULD NOT WRITE") +
+               L", Export.lua " + expState);
+        summary += d + L"\n   hook " + (okH ? L"ok" : L"FAILED") + L", Export.lua " + expState + L"\n";
+    }
+    return summary;
+}
+#endif
 
 static LRESULT CALLBACK HiddenProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -553,6 +824,11 @@ static LRESULT CALLBACK HiddenProc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (l == WM_LBUTTONDBLCLK) OpenEditor();
         return 0;
     case WM_OPEN_EDITOR: OpenEditor(); return 0;
+#ifdef IC_KOREA
+    case WM_TIMER:
+        if (w == 7) CheckForGame();
+        return 0;
+#endif
     case WM_COMMAND:
         switch (LOWORD(w))
         {
@@ -566,6 +842,25 @@ static LRESULT CALLBACK HiddenProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 WritePrivateProfileStringW(L"Photo", L"Caption", v.c_str(), g_ini.c_str());
             break;
         }
+        case ID_NAME:
+        {
+            std::wstring v = IniStr(L"Photo", L"PilotName");
+            if (InputBox(L"My pilot name on photos",
+                         L"Written as \"Pilot <name>\" on new photos when the game doesn't provide it, e.g. Gonzo.", v))
+                WritePrivateProfileStringW(L"Photo", L"PilotName", v.c_str(), g_ini.c_str());
+            break;
+        }
+#ifndef IC_KOREA
+        case ID_REPAIR:
+        {
+            std::wstring r = EnsureDcsScripts();
+            MessageBoxW(nullptr, (L"Caption scripts checked:\n\n" + r + L"\nRestart DCS if it is running.").c_str(), IC_NAME,
+                        MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+            break;
+        }
+#endif
+        case ID_ATTACH: IniSetInt(L"Game", L"Attach", IniInt(L"Game", L"Attach", 1) ? 0 : 1); break;
+        case ID_ENABLED: IniSetInt(L"Camera", L"Enabled", IniInt(L"Camera", L"Enabled", 1) ? 0 : 1); break;
         case ID_FOLLOW: IniSetInt(L"FlatScreen", L"FollowAim", IniInt(L"FlatScreen", L"FollowAim", 1) ? 0 : 1); break;
         case ID_FILM: IniSetInt(L"Camera", L"FilmPack", IniInt(L"Camera", L"FilmPack", 10) > 0 ? 0 : 10); break;
         case ID_DETAILS: IniSetInt(L"Photo", L"CaptionDetails", IniInt(L"Photo", L"CaptionDetails", 0) ? 0 : 1); break;
@@ -595,10 +890,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd, int)
     g_hinst = hinst;
     bool wantEditor = cmd && wcsstr(cmd, L"/edit");
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"DCSInstantCamTray");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, IC_MUTEX);
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
-        HWND other = FindWindowW(L"ICTrayHidden", nullptr);
+        HWND other = FindWindowExW(HWND_MESSAGE, nullptr, IC_HIDDEN, nullptr);
         if (other) PostMessageW(other, WM_OPEN_EDITOR, 0, 0);
         return 0;
     }
@@ -619,7 +914,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd, int)
     PWSTR saved = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)))
     {
-        g_dataDir = std::wstring(saved) + L"\\InstantCam";
+        g_dataDir = std::wstring(saved) + L"\\" IC_DATA;
         CoTaskMemFree(saved);
     }
     CreateDirectoryW(g_dataDir.c_str(), nullptr);
@@ -637,10 +932,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd, int)
     WNDCLASSW wc{};
     wc.lpfnWndProc = HiddenProc;
     wc.hInstance = hinst;
-    wc.lpszClassName = L"ICTrayHidden";
+    wc.lpszClassName = IC_HIDDEN;
     RegisterClassW(&wc);
-    g_hidden = CreateWindowW(L"ICTrayHidden", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, nullptr);
+    g_hidden = CreateWindowW(IC_HIDDEN, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, nullptr);
     AddTrayIcon(firstRun);
+#ifndef IC_KOREA
+    EnsureDcsScripts();  // every start: repair the caption scripts for this user
+#endif
+#ifdef IC_KOREA
+    SetTimer(g_hidden, 7, 3000, nullptr);
+#endif
     if (wantEditor) OpenEditor();
 
     MSG msg;

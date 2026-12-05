@@ -75,7 +75,62 @@ local function writeMissionInfo()
     os.remove(dir .. "towns.txt")
 end
 
+-- Caption data straight from the game GUI: mission clock, aircraft and pilot.
+-- This keeps captions working when Export.lua is missing or a server blocks player export.
+local IC_PORT = 47811
+local ic = { udp = nil, next = 0, start = 0 }
+
+local function icSocket()
+    if ic.udp then return ic.udp end
+    package.path = package.path .. ";.\\LuaSocket\\?.lua"
+    package.cpath = package.cpath .. ";.\\LuaSocket\\?.dll"
+    local okS, socket = pcall(require, "socket")
+    if okS and socket then
+        ic.udp = socket.udp()
+        if ic.udp then ic.udp:settimeout(0) end
+    end
+    return ic.udp
+end
+
+local function icMissionStart()
+    local m = DCS.getCurrentMission and DCS.getCurrentMission()
+    ic.start = (m and m.mission and m.mission.start_time) or 0
+end
+
+local function icSend()
+    local now = DCS.getRealTime and DCS.getRealTime() or 0
+    if now < ic.next then return end
+    ic.next = now + 1.0
+    local udp = icSocket()
+    if not udp then return end
+    local unitType = (DCS.getPlayerUnitType and DCS.getPlayerUnitType()) or ""
+    if unitType == "" then return end  -- not in a cockpit
+    local pilot = ""
+    if net and net.get_my_player_id and net.get_player_info then
+        local okP, name = pcall(net.get_player_info, net.get_my_player_id(), "name")
+        if okP and name then pilot = name end
+    end
+    local mtime = ic.start + ((DCS.getModelTime and DCS.getModelTime()) or 0)
+    local pos = "0|0|0|0|0|0|0|0"
+    if Export and Export.LoGetSelfData then
+        local okD, me = pcall(Export.LoGetSelfData)
+        if okD and type(me) == "table" and me.LatLongAlt and me.Position then
+            local ias = 0
+            if Export.LoGetIndicatedAirSpeed then
+                local okI, v = pcall(Export.LoGetIndicatedAirSpeed)
+                if okI and v then ias = v end
+            end
+            pos = string.format("1|%.6f|%.6f|%.1f|%.1f|%.1f|%.1f|%.1f", me.LatLongAlt.Lat or 0, me.LatLongAlt.Long or 0,
+                me.LatLongAlt.Alt or 0, math.deg(me.Heading or 0), ias, me.Position.x or 0, me.Position.z or 0)
+        end
+    end
+    local msg = string.format("IC2|%s|%s|%.0f|%s", string.gsub(tostring(unitType), "|", "/"),
+        string.gsub(tostring(pilot), "|", "/"), mtime, pos)
+    udp:sendto(msg, "127.0.0.1", IC_PORT)
+end
+
 DCS.setUserCallbacks({
-    onMissionLoadEnd = function() pcall(writeMissionInfo) end,
-    onSimulationStart = function() pcall(writeMissionInfo) end,
+    onMissionLoadEnd = function() pcall(writeMissionInfo); pcall(icMissionStart) end,
+    onSimulationStart = function() pcall(writeMissionInfo); pcall(icMissionStart) end,
+    onSimulationFrame = function() pcall(icSend) end,
 })

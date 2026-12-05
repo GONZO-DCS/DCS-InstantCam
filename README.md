@@ -10,6 +10,9 @@ complete with handwritten notes on where and when it was taken.
 
 *Preview images use a test scene; in DCS the camera shows your real view.*
 
+> **Korea. IL-2 Series:** a separate edition, *Korea Instant Cam*, is included (VR via OpenXR and flat screen).
+> Download `Korea_InstantCam_Setup_v1.0.1.exe` from the Releases page. It is in testing.
+
 ## Features
 - Works in any aircraft, single player and multiplayer, client side only (nothing needed on the server)
 - VR (OpenXR) and flat screen (DirectX 11)
@@ -20,7 +23,7 @@ complete with handwritten notes on where and when it was taken.
 - Photos saved as PNG – ready for an OpenKneeboard tab
 
 ## Install
-1. Download `DCS_InstantCam_Setup_v1.4.2.exe` from the [Releases](../../releases) page.
+1. Download `DCS_InstantCam_Setup_v1.4.5.exe` from the [Releases](../../releases) page.
 2. Run it (close DCS first). On the Components page, tick **Desktop shortcut** if you want an icon on your desktop. Windows may say "Windows protected your PC" because the installer isn't code-signed: click **More info → Run anyway**.
 3. Start DCS and press **Mouse 4** in the cockpit.
 

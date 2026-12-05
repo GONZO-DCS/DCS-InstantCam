@@ -4,12 +4,12 @@ Unicode true
 !include "x64.nsh"
 
 !define APPNAME "DCS Instant Cam"
-!define APPVER "1.4.2"
+!define APPVER "1.4.5"
 !define REGLAYERS "SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DCSInstantCam"
 
 Name "${APPNAME} ${APPVER}"
-OutFile "dist/DCS_InstantCam_Setup_v1.4.2.exe"
+OutFile "dist/DCS_InstantCam_Setup_v1.4.5.exe"
 InstallDir "$PROGRAMFILES64\DCS Instant Cam"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma

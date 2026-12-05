@@ -1,4 +1,4 @@
-DCS INSTANT CAM v1.4
+DCS INSTANT CAM v1.4.5
 A handheld instant camera for DCS World, in VR and on a flat screen, for every aircraft.
 =====================================================================
 
@@ -23,6 +23,13 @@ HOW IT LOOKS
   it follows the mouse, and its screen shows exactly what the photo will
   capture. (Set FollowAim=0 in InstantCam.ini to keep the camera in the
   lower-right corner with a viewfinder frame on the scene instead.)
+
+CAMERA ON / OFF
+  The camera works while the tray app (camera icon by the clock) is
+  running. Tray menu > "Camera on" switches it off and on; Exit closes the
+  tray app and switches the camera off in the game within ~2 seconds.
+  (To keep the camera working without the tray app, set RequireTray=0 in
+  the [Camera] section of InstantCam.ini.)
 
 CONTROLS (defaults)
   Mouse 4 (side/back button) .... raise / lower the camera
@@ -98,6 +105,9 @@ GOOD TO KNOW
 
 TROUBLESHOOTING
   Log file: Saved Games\InstantCam\InstantCam.log
+  Captions show your PC's date and time instead of the mission's? Make
+  sure the tray app is running (it sets up the caption scripts each time
+  it starts), then tray menu > "Check DCS caption scripts", restart DCS.
   To switch the VR part off without uninstalling, set the environment variable
   DISABLE_XR_APILAYER_INSTANTCAM=1. To switch the flat-screen part off, delete
   Saved Games\DCS\Scripts\Hooks\InstantCamHook.lua.

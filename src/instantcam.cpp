@@ -15,12 +15,15 @@
 #include <knownfolders.h>
 #include <mmsystem.h>
 #include <d3d11_1.h>
-#include <dxgi1_2.h>
+#include <d3d12.h>
+#include <d3d11on12.h>
+#include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D11
+#define XR_USE_GRAPHICS_API_D3D12
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
@@ -36,13 +39,24 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <set>
+#include <functional>
 #include <vector>
 
 #include "shader_src.h"
 #include "compose.h"
 
-#define IC_VERSION "1.4.0"
-#define LAYER_NAME "XR_APILAYER_NOVENDOR_instantcam"
+#ifdef IC_KOREA
+#define IC_VERSION "1.0.1"
+#define IC_PRODUCT "Korea Instant Cam"
+#define IC_DATA_FOLDER L"Korea Instant Cam"
+#define IC_TRAY_CLASS L"ICKTrayHidden"
+#else
+#define IC_VERSION "1.4.5"
+#define IC_PRODUCT "DCS Instant Cam"
+#define IC_DATA_FOLDER L"InstantCam"
+#define IC_TRAY_CLASS L"ICTrayHidden"
+#endif
 
 // ---------------------------------------------------------------------------
 // Utilities
@@ -97,7 +111,7 @@ static void InitPaths()
     PWSTR saved = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)))
     {
-        g_dataDir = std::wstring(saved) + L"\\InstantCam";
+        g_dataDir = std::wstring(saved) + L"\\" IC_DATA_FOLDER;
         CoTaskMemFree(saved);
     }
     else
@@ -124,6 +138,9 @@ struct Config
     float printSeconds = 8.f;
     int filmPack = 10;          // shots per film pack, 0 = unlimited
     int captionDetails = 0;     // 1 = add altitude / speed / heading line
+    int enabled = 1;            // camera switched on in the tray menu
+    int requireTray = 1;        // camera only works while the tray app is running
+    std::wstring pilotName;     // used when the game doesn't tell us
     int flatFollow = 1;         // flat screen: 1 = camera follows the aim, 0 = fixed in the corner
     int photoSize = 1536;
     int sound = 1;
@@ -180,9 +197,17 @@ static const char* kDefaultIni =
     "; 1 = the camera follows where you aim (held up in front of the target), 0 = fixed in the lower-right corner\r\n"
     "FollowAim=1\r\n"
     "\r\n"
+#ifdef IC_KOREA
+    "[Game]\r\n"
+    "; The camera works in programs whose path contains this text (the game's install folder)\r\n"
+    "PathContains=IL2Series\r\n"
+    "; 1 = the tray app loads the camera into the game when it starts (flat screen), 0 = VR only\r\n"
+    "Attach=1\r\n";
+#else
     "[Telemetry]\r\n"
     "; UDP port used by InstantCamExport.lua (must match the Lua file)\r\n"
     "Port=47811\r\n";
+#endif
 
 static float IniFloat(const wchar_t* ini, const wchar_t* sec, const wchar_t* key, float def)
 {
@@ -223,6 +248,11 @@ static void LoadConfig()
     GetPrivateProfileStringW(L"Photo", L"Caption", L"", cap, 256, p);
     g_cfg.caption = cap;
     g_cfg.captionDetails = GetPrivateProfileIntW(L"Photo", L"CaptionDetails", 0, p);
+    g_cfg.enabled = GetPrivateProfileIntW(L"Camera", L"Enabled", 1, p);
+    g_cfg.requireTray = GetPrivateProfileIntW(L"Camera", L"RequireTray", 1, p);
+    wchar_t pn[128];
+    GetPrivateProfileStringW(L"Photo", L"PilotName", L"", pn, 128, p);
+    g_cfg.pilotName = pn;
     g_cfg.flatFollow = GetPrivateProfileIntW(L"FlatScreen", L"FollowAim", 1, p);
     g_cfg.telemetryPort = GetPrivateProfileIntW(L"Telemetry", L"Port", 47811, p);
 }
@@ -268,6 +298,9 @@ static XrVector3f ToXr(V3 v) { return {v.x, v.y, v.z}; }
 // Input (mouse low-level hook + keyboard polling)
 // ---------------------------------------------------------------------------
 
+// Camera on/off: switched in the tray menu, and off while the tray app isn't running.
+static std::atomic<bool> g_camOn{true};
+
 struct InputState
 {
     std::atomic<bool> raised{false};
@@ -279,7 +312,7 @@ static std::atomic<DWORD> g_hookThreadId{0};
 
 static LRESULT CALLBACK MouseHookProc(int code, WPARAM w, LPARAM l)
 {
-    if (code == HC_ACTION && IsOurProcessForeground())
+    if (code == HC_ACTION && g_camOn && IsOurProcessForeground())
     {
         auto* m = reinterpret_cast<MSLLHOOKSTRUCT*>(l);
         if ((w == WM_XBUTTONDOWN || w == WM_XBUTTONUP) && g_cfg.raiseMouseButton > 0 &&
@@ -358,12 +391,14 @@ struct Telemetry
     bool valid = false;
     std::string aircraft;
     std::string pilot;
-    bool hasPos = false;
+    bool hasPos = false;     // DCS map metres known
+    bool hasLatLon = false;  // lat/lon/alt/heading/speed known
     double px = 0, pz = 0;  // DCS map metres (x north, z east)
     double lat = 0, lon = 0, altM = 0, hdgDeg = 0, iasMs = 0, missionTime = -1;
     double receivedAt = 0;
 };
 static std::mutex g_telMutex;
+static Telemetry g_hookTel;  // from InstantCamHook.lua (works even when a server blocks export)
 static Telemetry g_tel;
 static std::thread g_telThread;
 static std::atomic<bool> g_telStop{false};
@@ -394,8 +429,10 @@ static void TelemetryLoop()
         int n = recv(s, buf, sizeof(buf) - 1, 0);
         if (n <= 0) continue;
         buf[n] = 0;
-        // IC1|name|lat|lon|alt_m|hdg_deg|ias_ms|mission_time_s
-        if (strncmp(buf, "IC1|", 4) != 0) continue;
+        // IC1|type|lat|lon|alt_m|hdg_deg|ias_ms|mission_time_s|pilot|x|z           (Export.lua)
+        // IC2|type|pilot|mission_time_s|haspos|lat|lon|alt_m|hdg_deg|ias_ms|x|z   (InstantCamHook.lua)
+        bool ic1 = strncmp(buf, "IC1|", 4) == 0, ic2 = strncmp(buf, "IC2|", 4) == 0;
+        if (!ic1 && !ic2) continue;
         std::vector<std::string> parts;
         std::string cur;
         for (int i = 4; i <= n; ++i)
@@ -403,21 +440,52 @@ static void TelemetryLoop()
             if (i == n || buf[i] == '|') { parts.push_back(cur); cur.clear(); }
             else cur.push_back(buf[i]);
         }
-        if (parts.size() < 7) continue;
         Telemetry t;
-        t.valid = !parts[0].empty();
-        t.aircraft = parts[0];
-        t.lat = atof(parts[1].c_str());
-        t.lon = atof(parts[2].c_str());
-        t.altM = atof(parts[3].c_str());
-        t.hdgDeg = atof(parts[4].c_str());
-        t.iasMs = atof(parts[5].c_str());
-        t.missionTime = atof(parts[6].c_str());
-        if (parts.size() >= 8) t.pilot = parts[7];
-        if (parts.size() >= 10) { t.px = atof(parts[8].c_str()); t.pz = atof(parts[9].c_str()); t.hasPos = true; }
+        if (ic1)
+        {
+            if (parts.size() < 7) continue;
+            t.valid = !parts[0].empty();
+            t.aircraft = parts[0];
+            t.lat = atof(parts[1].c_str());
+            t.lon = atof(parts[2].c_str());
+            t.altM = atof(parts[3].c_str());
+            t.hdgDeg = atof(parts[4].c_str());
+            t.iasMs = atof(parts[5].c_str());
+            t.missionTime = atof(parts[6].c_str());
+            t.hasLatLon = true;
+            if (parts.size() >= 8) t.pilot = parts[7];
+            if (parts.size() >= 10) { t.px = atof(parts[8].c_str()); t.pz = atof(parts[9].c_str()); t.hasPos = true; }
+        }
+        else
+        {
+            if (parts.size() < 4) continue;
+            t.valid = true;
+            t.aircraft = parts[0];
+            t.pilot = parts[1];
+            t.missionTime = atof(parts[2].c_str());
+            if (parts.size() >= 11 && parts[3] == "1")
+            {
+                t.lat = atof(parts[4].c_str());
+                t.lon = atof(parts[5].c_str());
+                t.altM = atof(parts[6].c_str());
+                t.hdgDeg = atof(parts[7].c_str());
+                t.iasMs = atof(parts[8].c_str());
+                t.px = atof(parts[9].c_str());
+                t.pz = atof(parts[10].c_str());
+                t.hasLatLon = t.hasPos = true;
+            }
+        }
         t.receivedAt = NowSeconds();
+        static bool seen1 = false, seen2 = false;
+        if (ic1 && !seen1) { seen1 = true; Log("Caption data arriving from Export.lua"); }
+        if (ic2 && !seen2)
+        {
+            seen2 = true;
+            Log("Caption data arriving from the DCS hook (%s)", t.hasPos ? "with position" : "no position - server blocks export");
+        }
         std::lock_guard<std::mutex> lk(g_telMutex);
-        g_tel = t;
+        if (ic1) g_tel = t;
+        else g_hookTel = t;
     }
     closesocket(s);
     WSACleanup();
@@ -425,6 +493,9 @@ static void TelemetryLoop()
 
 static void StartTelemetry()
 {
+#ifdef IC_KOREA
+    return;  // the game has no caption data feed
+#endif
     if (g_telThread.joinable()) return;
     g_telStop = false;
     g_telThread = std::thread(TelemetryLoop);
@@ -591,18 +662,19 @@ static std::vector<std::wstring> CaptionLines(const Telemetry& tel, const SYSTEM
              when.wMinute);
     std::wstring place;
     if (tel.valid && tel.hasPos) place = NearestAirfield(tel.px, tel.pz);
-    if (place.empty() && tel.valid) place = NearestPlace(tel.lat, tel.lon);
+    if (place.empty() && tel.valid && tel.hasLatLon) place = NearestPlace(tel.lat, tel.lon);
     std::wstring line1 = place.empty() ? std::wstring(date) : place + L" - " + date;
 
     std::vector<std::wstring> parts2;
     if (tel.valid && !tel.pilot.empty()) parts2.push_back(L"Pilot " + Widen(tel.pilot));
+    else if (!g_cfg.pilotName.empty()) parts2.push_back(L"Pilot " + g_cfg.pilotName);
     if (tel.valid && !tel.aircraft.empty()) parts2.push_back(PrettyAircraft(tel.aircraft));
     if (!g_cfg.caption.empty()) parts2.push_back(g_cfg.caption);
     std::wstring line2;
     for (size_t i = 0; i < parts2.size(); ++i) line2 += (i ? L" | " : L"") + parts2[i];
 
     std::wstring line3;
-    if (g_cfg.captionDetails && tel.valid)
+    if (g_cfg.captionDetails && tel.valid && tel.hasLatLon)
     {
         wchar_t b[160];
         long ft = lround(tel.altM * 3.28084);
@@ -671,6 +743,59 @@ static bool g_active = false;  // true only in DCS with D3D11
 static XrInstance g_instance = XR_NULL_HANDLE;
 static XrSession g_session = XR_NULL_HANDLE;
 
+// ---- DirectX 12 games: we render through D3D11On12 on the game's own queue ----
+static ID3D11On12Device* g_on12 = nullptr;
+static std::set<ID3D11Resource*> g_wrapped;   // resources that wrap D3D12 ones
+static std::set<ID3D11Resource*> g_acquired;  // wrapped resources currently acquired
+
+static ID3D11Texture2D* Wrap12(ID3D12Resource* res, UINT bind, D3D12_RESOURCE_STATES in, D3D12_RESOURCE_STATES out)
+{
+    if (!g_on12 || !res) return nullptr;
+    D3D11_RESOURCE_FLAGS f{};
+    f.BindFlags = bind;
+    ID3D11Texture2D* t = nullptr;
+    if (FAILED(g_on12->CreateWrappedResource(res, &f, in, out, __uuidof(ID3D11Texture2D), (void**)&t))) return nullptr;
+    g_wrapped.insert(t);
+    return t;
+}
+static void ReleaseWrapped(ID3D11Texture2D*& t)
+{
+    if (!t) return;
+    g_wrapped.erase(t);
+    g_acquired.erase(t);
+    t->Release();
+    t = nullptr;
+}
+// Acquire the wrapped ones among these resources (returns what was acquired, release afterwards)
+static std::vector<ID3D11Resource*> AcquireFor(std::initializer_list<ID3D11View*> views)
+{
+    std::vector<ID3D11Resource*> got;
+    if (!g_on12) return got;
+    for (ID3D11View* v : views)
+    {
+        if (!v) continue;
+        ID3D11Resource* r = nullptr;
+        v->GetResource(&r);
+        if (r)
+        {
+            if (g_wrapped.count(r) && !g_acquired.count(r) &&
+                std::find(got.begin(), got.end(), r) == got.end())
+                got.push_back(r);
+            r->Release();
+        }
+    }
+    if (!got.empty()) g_on12->AcquireWrappedResources(got.data(), (UINT)got.size());
+    for (auto* r : got) g_acquired.insert(r);
+    return got;
+}
+static void ReleaseAcquired(std::vector<ID3D11Resource*>& got)
+{
+    if (got.empty()) return;
+    g_on12->ReleaseWrappedResources(got.data(), (UINT)got.size());
+    for (auto* r : got) g_acquired.erase(r);
+    got.clear();
+}
+
 struct SwapInfo
 {
     int64_t format = 0;
@@ -682,6 +807,7 @@ struct SwapInfo
     std::map<uint32_t, ID3D11ShaderResourceView*> srvs;
     bool sampleIsLinear = false;
     bool srvFailed = false;
+    bool wrapped = false;  // images are D3D11On12 wrappers we own
 };
 static std::mutex g_swapMutex;
 static std::unordered_map<XrSwapchain, SwapInfo> g_swaps;
@@ -731,6 +857,7 @@ static_assert(sizeof(CBData) % 16 == 0, "cbuffer size");
 struct QuadTarget
 {
     XrSwapchain sc = XR_NULL_HANDLE;
+    bool wrapped = false;
     uint32_t w = 0, h = 0;
     bool outLinear = true;
     std::vector<ID3D11Texture2D*> images;
@@ -852,23 +979,24 @@ struct Renderer
         dev = d;
         dev->AddRef();
         dev->GetImmediateContext(&ctx);
-        if (FAILED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) ||
-            FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)))
-        {
-            Log("D3D11.1 interfaces unavailable");
-            return false;
-        }
+        bool have11_1 = SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) &&
+                        SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1));
         D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
-        UINT stFlags = (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
-                           ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
-                           : 0;
-        if (FAILED(dev1->CreateDeviceContextState(stFlags, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1),
-                                                  nullptr, &state)))
+        if (have11_1)
         {
-            Log("CreateDeviceContextState failed");
+            UINT stFlags = (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+                               ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
+                               : 0;
+            if (FAILED(dev1->CreateDeviceContextState(stFlags, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1),
+                                                      nullptr, &state)))
+                state = nullptr;
+        }
+        if (!state && !g_on12)
+        {
+            // on the game's own D3D11 device we must save/restore its state
+            Log("D3D11.1 context state unavailable");
             return false;
         }
-
         HMODULE comp = LoadLibraryW(L"d3dcompiler_47.dll");
         auto compile = comp ? (PFN_D3DCompile_)GetProcAddress(comp, "D3DCompile") : nullptr;
         if (!compile) { Log("d3dcompiler_47.dll not found"); return false; }
@@ -993,7 +1121,17 @@ struct Renderer
         uint32_t cnt = 0;
         g_next.EnumerateSwapchainImages(q.sc, 0, &cnt, nullptr);
         std::vector<XrSwapchainImageD3D11KHR> imgs(cnt, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
-        g_next.EnumerateSwapchainImages(q.sc, cnt, &cnt, (XrSwapchainImageBaseHeader*)imgs.data());
+        if (g_on12)
+        {
+            std::vector<XrSwapchainImageD3D12KHR> imgs12(cnt, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+            g_next.EnumerateSwapchainImages(q.sc, cnt, &cnt, (XrSwapchainImageBaseHeader*)imgs12.data());
+            for (uint32_t i = 0; i < cnt; ++i)
+                imgs[i].texture = Wrap12(imgs12[i].texture, D3D11_BIND_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                         D3D12_RESOURCE_STATE_RENDER_TARGET);
+            q.wrapped = true;
+        }
+        else
+            g_next.EnumerateSwapchainImages(q.sc, cnt, &cnt, (XrSwapchainImageBaseHeader*)imgs.data());
         for (auto& im : imgs)
         {
             q.images.push_back(im.texture);
@@ -1012,7 +1150,9 @@ struct Renderer
     {
         for (auto* r : q.rtvs) if (r) r->Release();
         q.rtvs.clear();
+        if (q.wrapped) for (auto*& t : q.images) ReleaseWrapped(t);
         q.images.clear();
+        q.wrapped = false;
         if (q.sc) g_next.DestroySwapchain(q.sc);
         q.sc = XR_NULL_HANDLE;
     }
@@ -1046,12 +1186,14 @@ struct Renderer
         ctx->PSSetConstantBuffers(0, 1, &cb);
         ctx->PSSetSamplers(0, 1, &samp);
         ID3D11ShaderResourceView* srvs[4] = {eye, print, focus, bodySrv};
+        auto acq = AcquireFor({rtv, eye, focus});
         ctx->PSSetShaderResources(0, 4, srvs);
         ctx->Draw(3, 0);
         ID3D11ShaderResourceView* nulls[4] = {nullptr, nullptr, nullptr, nullptr};
         ctx->PSSetShaderResources(0, 4, nulls);
         ID3D11RenderTargetView* nullRtv = nullptr;
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        ReleaseAcquired(acq);
     }
 
     bool DrawQuad(QuadTarget& q, const CBData& data, ID3D11ShaderResourceView* eye,
@@ -1260,8 +1402,18 @@ static bool TryShutter(int shots, bool raised, const CBData& cb, ID3D11ShaderRes
     GetLocalTime(&g_cam.shotTime);
     {
         std::lock_guard<std::mutex> lk(g_telMutex);
-        g_cam.shotTel = g_tel;
-        if (now - g_tel.receivedAt > 5.0) g_cam.shotTel.valid = false;
+        bool expFresh = g_tel.valid && now - g_tel.receivedAt <= 5.0;
+        bool hookFresh = g_hookTel.valid && now - g_hookTel.receivedAt <= 5.0;
+        if (expFresh)
+        {
+            g_cam.shotTel = g_tel;
+            if (hookFresh && g_cam.shotTel.pilot.empty()) g_cam.shotTel.pilot = g_hookTel.pilot;
+        }
+        else if (hookFresh)
+            g_cam.shotTel = g_hookTel;
+        else
+            g_cam.shotTel = Telemetry{};
+        Log("Caption data: %s", expFresh ? "Export.lua" : hookFresh ? (g_hookTel.hasPos ? "hook (with position)" : "hook (no position)") : "none - PC clock used");
     }
     g_cam.flashUntil = now + 0.15;
     g_r.cardFresh = false;
@@ -1300,9 +1452,24 @@ static FrameInput PollInput()
                 }
                 lastWrite = fa.ftLastWriteTime;
             }
+            // the tray app's hidden window is message-only, so look for it there
+            bool trayUp = FindWindowExW(HWND_MESSAGE, nullptr, IC_TRAY_CLASS, nullptr) != nullptr;
+            bool on = g_cfg.enabled && (!g_cfg.requireTray || trayUp);
+            if (on != g_camOn.load())
+            {
+                g_camOn = on;
+                if (!on) g_in.raised = false;
+                Log("Camera %s", on ? "on" : (g_cfg.enabled ? "off (tray app not running)" : "off (switched off in tray menu)"));
+            }
         }
     }
-    if (g_cam.kRaise.Pressed(g_cfg.keyRaise, fi.fg)) g_in.raised = !g_in.raised;
+    if (!g_camOn)
+    {
+        // keep the lowering animation and any print fading out, ignore all input
+        g_in.raised = false;
+        g_in.dx = 0; g_in.dy = 0; g_in.wheel = 0; g_in.shutter = 0; g_in.recenter = 0;
+    }
+    else if (g_cam.kRaise.Pressed(g_cfg.keyRaise, fi.fg)) g_in.raised = !g_in.raised;
     if (g_cam.kShutter.Pressed(g_cfg.keyShutter, fi.fg) && g_in.raised) g_in.shutter++;
     if (g_cam.kRecenter.Pressed(g_cfg.keyRecenter, fi.fg) && g_in.raised) g_in.recenter++;
     fi.raised = g_in.raised;
@@ -1402,7 +1569,7 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
     FillCommon(cb, now);
 
     ID3DDeviceContextState* prev = nullptr;
-    g_r.ctx1->SwapDeviceContextState(g_r.state, &prev);
+    if (g_r.state) g_r.ctx1->SwapDeviceContextState(g_r.state, &prev);
 
     // shutter
     if (TryShutter(fi.shots, raised, cb, eyeSrv, focusSrv, now))
@@ -1467,8 +1634,9 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
         }
     }
 
-    g_r.ctx1->SwapDeviceContextState(prev, nullptr);
+    if (g_r.state) g_r.ctx1->SwapDeviceContextState(prev, nullptr);
     if (prev) prev->Release();
+    if (g_on12) g_r.ctx->Flush();  // hand our D3D11On12 work to the game's queue now
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,8 +1645,6 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
 
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Present)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-static PFN_Present g_origPresent = nullptr;
-static PFN_Present1 g_origPresent1 = nullptr;
 static std::atomic<bool> g_2dInstalled{false};
 static float g_aimX = 0, g_aimY = 0;  // 2D aim point in screen tangent units (screen height = 2)
 
@@ -1515,26 +1681,10 @@ static bool EnsureSceneCopy(ID3D11Texture2D* bb, const D3D11_TEXTURE2D_DESC& bd)
     return true;
 }
 
-static void Draw2D(IDXGISwapChain* sc)
+// The flat-screen camera for one presented frame. getBB returns the back buffer as a D3D11
+// texture (acquired, for D3D12 games); doneBB gives it back.
+static void Draw2DCore(const std::function<ID3D11Texture2D*()>& getBB, const std::function<void(ID3D11Texture2D*)>& doneBB)
 {
-    if (g_session || g_r.failed) return;  // VR session owns the camera
-    ID3D11Device* dev = nullptr;
-    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) || !dev) return;
-    if (!g_r.ok)
-    {
-        if (!g_r.Init(dev))
-        {
-            Log("2D renderer init failed");
-            g_r.Shutdown();
-            g_r.failed = true;
-            dev->Release();
-            return;
-        }
-    }
-    bool sameDev = (g_r.dev == dev);
-    dev->Release();
-    if (!sameDev) return;
-
     FrameInput fi = PollInput();
     double now = fi.now;
     ProcessReadback();
@@ -1542,11 +1692,11 @@ static void Draw2D(IDXGISwapChain* sc)
     bool visible = g_cam.raise > 0.001f || g_cam.printActive;
     if (!visible && fi.shots == 0) return;
 
-    ID3D11Texture2D* bb = nullptr;
-    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return;
+    ID3D11Texture2D* bb = getBB();
+    if (!bb) return;
     D3D11_TEXTURE2D_DESC bd;
     bb->GetDesc(&bd);
-    if (!EnsureSceneCopy(bb, bd)) { bb->Release(); return; }
+    if (!EnsureSceneCopy(bb, bd)) { doneBB(bb); return; }
 
     const float W = (float)bd.Width, H = (float)bd.Height, asp = W / H;
     // zoom -> half height of the capture frame, in tangent units (full screen height = 2)
@@ -1591,7 +1741,7 @@ static void Draw2D(IDXGISwapChain* sc)
     cb.p5[3] = (1 - (g_aimY - th)) / 2;
 
     ID3DDeviceContextState* prev = nullptr;
-    g_r.ctx1->SwapDeviceContextState(g_r.state, &prev);
+    if (g_r.state) g_r.ctx1->SwapDeviceContextState(g_r.state, &prev);
 
     TryShutter(fi.shots, fi.raised, cb, g_r.sceneSrv, nullptr, now);
     cb.p0[2] = g_cam.flashUntil > now ? (float)((g_cam.flashUntil - now) / 0.15) : 0.f;
@@ -1664,22 +1814,194 @@ static void Draw2D(IDXGISwapChain* sc)
         rtv->Release();
     }
 
-    g_r.ctx1->SwapDeviceContextState(prev, nullptr);
+    if (g_r.state) g_r.ctx1->SwapDeviceContextState(prev, nullptr);
     if (prev) prev->Release();
-    bb->Release();
+    doneBB(bb);
+    if (g_on12) g_r.ctx->Flush();  // hand our D3D11On12 work to the game's queue now
+}
+
+// ---- DirectX 12 games: find the game's queue, wrap its back buffers ----
+static ID3D12CommandQueue* g_gameQueue = nullptr;
+static std::mutex g_bbMutex;
+static std::map<ID3D12Resource*, ID3D11Texture2D*> g_bbWrapped;
+
+static void ReleaseBackBuffers()
+{
+    std::lock_guard<std::mutex> lk(g_bbMutex);
+    if (g_bbWrapped.empty()) return;
+    for (auto& kv : g_bbWrapped) ReleaseWrapped(kv.second);
+    g_bbWrapped.clear();
+    if (g_r.ctx) g_r.ctx->Flush();  // let D3D11On12 drop its references before the game resizes
+}
+
+static void Draw2D12(IDXGISwapChain* sc, ID3D12Device* d12)
+{
+    if (!g_gameQueue) return;  // not seen the game's queue yet
+    ID3D12Device* qdev = nullptr;
+    if (FAILED(g_gameQueue->GetDevice(__uuidof(ID3D12Device), (void**)&qdev)) || !qdev) return;
+    bool same = (qdev == d12);
+    qdev->Release();
+    if (!same) return;
+    if (!g_r.ok)
+    {
+        ID3D11Device* dev11 = nullptr;
+        ID3D11DeviceContext* ctx11 = nullptr;
+        IUnknown* queues[1] = {g_gameQueue};
+        HRESULT hr = D3D11On12CreateDevice(d12, 0, nullptr, 0, queues, 1, 0, &dev11, &ctx11, nullptr);
+        if (FAILED(hr) || !dev11 || FAILED(dev11->QueryInterface(__uuidof(ID3D11On12Device), (void**)&g_on12)))
+        {
+            Log("2D: D3D11On12 device creation failed (0x%08lx)", (unsigned long)hr);
+            if (ctx11) ctx11->Release();
+            if (dev11) dev11->Release();
+            g_r.failed = true;
+            return;
+        }
+        if (ctx11) ctx11->Release();
+        bool ok = g_r.Init(dev11);
+        dev11->Release();  // the renderer holds its own reference
+        if (!ok)
+        {
+            Log("2D renderer init failed (D3D12)");
+            g_r.Shutdown();
+            g_r.failed = true;
+            return;
+        }
+        Log("2D: DirectX 12 game, drawing through D3D11On12");
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) || !sc3) return;
+    UINT idx = sc3->GetCurrentBackBufferIndex();
+    sc3->Release();
+    Draw2DCore(
+        [&]() -> ID3D11Texture2D* {
+            ID3D12Resource* res = nullptr;
+            if (FAILED(sc->GetBuffer(idx, __uuidof(ID3D12Resource), (void**)&res)) || !res) return nullptr;
+            ID3D11Texture2D* t = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g_bbMutex);
+                auto it = g_bbWrapped.find(res);
+                if (it != g_bbWrapped.end()) t = it->second;
+                else
+                {
+                    t = Wrap12(res, D3D11_BIND_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT);
+                    if (t) g_bbWrapped[res] = t;
+                }
+            }
+            res->Release();
+            if (!t) return nullptr;
+            ID3D11Resource* r = t;
+            g_on12->AcquireWrappedResources(&r, 1);
+            g_acquired.insert(r);
+            return t;
+        },
+        [&](ID3D11Texture2D* t) {
+            ID3D11Resource* r = t;
+            g_on12->ReleaseWrappedResources(&r, 1);
+            g_acquired.erase(r);
+        });
+}
+
+static void Draw2D(IDXGISwapChain* sc)
+{
+    if (g_session || g_r.failed) return;  // VR session owns the camera
+    ID3D12Device* d12 = nullptr;
+    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D12Device), (void**)&d12)) && d12)
+    {
+        Draw2D12(sc, d12);
+        d12->Release();
+        return;
+    }
+    ID3D11Device* dev = nullptr;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) || !dev) return;
+    if (!g_r.ok)
+    {
+        if (!g_r.Init(dev))
+        {
+            Log("2D renderer init failed");
+            g_r.Shutdown();
+            g_r.failed = true;
+            dev->Release();
+            return;
+        }
+    }
+    bool sameDev = (g_r.dev == dev);
+    dev->Release();
+    if (!sameDev) return;
+    Draw2DCore(
+        [&]() -> ID3D11Texture2D* {
+            ID3D11Texture2D* bb = nullptr;
+            if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return nullptr;
+            return bb;
+        },
+        [&](ID3D11Texture2D* bb) { bb->Release(); });
+}
+
+// Swap chain vtables can differ (D3D11 vs D3D12 swap chains), so originals are kept per vtable.
+typedef HRESULT(STDMETHODCALLTYPE* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_ResizeBuffers1)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT,
+                                                       const UINT*, IUnknown* const*);
+typedef void(STDMETHODCALLTYPE* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+struct VtOrig
+{
+    void** vt = nullptr;
+    PFN_Present present = nullptr;
+    PFN_Present1 present1 = nullptr;
+    PFN_ResizeBuffers resize = nullptr;
+    PFN_ResizeBuffers1 resize1 = nullptr;
+};
+static VtOrig g_vt[4];
+static int g_vtCount = 0;
+static PFN_ExecuteCommandLists g_origExecute = nullptr;
+
+static VtOrig* FindVt(void* obj)
+{
+    void** vt = *reinterpret_cast<void***>(obj);
+    for (int i = 0; i < g_vtCount; ++i)
+        if (g_vt[i].vt == vt) return &g_vt[i];
+    return g_vtCount ? &g_vt[0] : nullptr;
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    VtOrig* o = FindVt(sc);
     if (!(flags & DXGI_PRESENT_TEST)) Draw2D(sc);
-    return g_origPresent(sc, sync, flags);
+    return o->present(sc, sync, flags);
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                               const DXGI_PRESENT_PARAMETERS* params)
 {
+    VtOrig* o = FindVt(sc);
     if (!(flags & DXGI_PRESENT_TEST)) Draw2D(sc);
-    return g_origPresent1(sc, sync, flags, params);
+    return o->present1(sc, sync, flags, params);
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
+{
+    ReleaseBackBuffers();
+    return FindVt(sc)->resize(sc, n, w, h, f, fl);
+}
+
+static HRESULT STDMETHODCALLTYPE HookResizeBuffers1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
+                                                    const UINT* mask, IUnknown* const* queues)
+{
+    ReleaseBackBuffers();
+    return FindVt(sc)->resize1(sc, n, w, h, f, fl, mask, queues);
+}
+
+static void STDMETHODCALLTYPE HookExecuteCommandLists(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
+{
+    if (!g_gameQueue)
+    {
+        D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
+        if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        {
+            q->AddRef();
+            g_gameQueue = q;
+            Log("2D: found the game's DirectX 12 queue");
+        }
+    }
+    g_origExecute(q, n, lists);
 }
 
 static bool PatchVtable(void** vt, int index, void* hook, void** orig)
@@ -1695,52 +2017,121 @@ static bool PatchVtable(void** vt, int index, void* hook, void** orig)
     return true;
 }
 
+// Hook every method we need on one swap chain's vtable (once per distinct vtable).
+static void HookSwapChainVtable(IDXGISwapChain* sc, bool alsoResize1, const char* what)
+{
+    void** vt = *reinterpret_cast<void***>(sc);
+    for (int i = 0; i < g_vtCount; ++i)
+        if (g_vt[i].vt == vt) { Log("2D: %s swap chain shares an already hooked vtable", what); return; }
+    if (g_vtCount >= 4) return;
+    VtOrig& o = g_vt[g_vtCount];
+    o.vt = vt;
+    bool a = PatchVtable(vt, 8, (void*)&HookPresent, (void**)&o.present);
+    bool r = PatchVtable(vt, 13, (void*)&HookResizeBuffers, (void**)&o.resize);
+    bool b = PatchVtable(vt, 22, (void*)&HookPresent1, (void**)&o.present1);
+    bool c = alsoResize1 ? PatchVtable(vt, 39, (void*)&HookResizeBuffers1, (void**)&o.resize1) : true;
+    g_vtCount++;
+    Log("2D: %s swap chain hooks: Present %s, Present1 %s, Resize %s/%s", what, a ? "ok" : "FAILED", b ? "ok" : "FAILED",
+        r ? "ok" : "FAILED", c ? "ok" : "FAILED");
+}
+
 static void Install2D()
 {
     if (g_2dInstalled.exchange(true)) return;
     HWND wnd = CreateWindowExW(0, L"STATIC", L"InstantCamDummy", WS_OVERLAPPED, 0, 0, 64, 64, nullptr, nullptr,
                                GetModuleHandleW(nullptr), nullptr);
     if (!wnd) { Log("2D: dummy window failed"); return; }
-    DXGI_SWAP_CHAIN_DESC scd{};
-    scd.BufferCount = 1;
-    scd.BufferDesc.Width = 64;
-    scd.BufferDesc.Height = 64;
-    scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.OutputWindow = wnd;
-    scd.SampleDesc.Count = 1;
-    scd.Windowed = TRUE;
-    scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    IDXGISwapChain* sc = nullptr;
-    ID3D11Device* dev = nullptr;
-    ID3D11DeviceContext* ctx = nullptr;
-    D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                               D3D11_SDK_VERSION, &scd, &sc, &dev, &fl, &ctx);
-    if (SUCCEEDED(hr) && sc)
+
+    // --- DirectX 11 swap chain ---
     {
-        void** vt = *reinterpret_cast<void***>(sc);
-        bool a = PatchVtable(vt, 8, (void*)&HookPresent, (void**)&g_origPresent);
-        IDXGISwapChain1* sc1 = nullptr;
-        bool b = false;
-        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), (void**)&sc1)) && sc1)
+        DXGI_SWAP_CHAIN_DESC scd{};
+        scd.BufferCount = 1;
+        scd.BufferDesc.Width = 64;
+        scd.BufferDesc.Height = 64;
+        scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.OutputWindow = wnd;
+        scd.SampleDesc.Count = 1;
+        scd.Windowed = TRUE;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        IDXGISwapChain* sc = nullptr;
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        D3D_FEATURE_LEVEL fl;
+        HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                                   D3D11_SDK_VERSION, &scd, &sc, &dev, &fl, &ctx);
+        if (SUCCEEDED(hr) && sc) HookSwapChainVtable(sc, false, "DX11");
+        else Log("2D: could not create DX11 dummy swap chain (0x%08lx)", (unsigned long)hr);
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+        if (sc) sc->Release();
+    }
+
+#ifdef IC_KOREA
+    // --- DirectX 12: swap chain (flip model) + command queue ---
+    {
+        ID3D12Device* dev = nullptr;
+        ID3D12CommandQueue* q = nullptr;
+        IDXGIFactory2* fac = nullptr;
+        IDXGISwapChain1* sc = nullptr;
+        HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev);
+        if (SUCCEEDED(hr))
         {
-            void** vt1 = *reinterpret_cast<void***>(sc1);
-            b = PatchVtable(vt1, 22, (void*)&HookPresent1, (void**)&g_origPresent1);
-            sc1->Release();
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            hr = dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&q);
         }
-        Log("2D: Present hook %s, Present1 hook %s", a ? "ok" : "FAILED", b ? "ok" : "FAILED");
+        if (SUCCEEDED(hr) && q)
+        {
+            void** qvt = *reinterpret_cast<void***>(q);
+            bool e = PatchVtable(qvt, 10, (void*)&HookExecuteCommandLists, (void**)&g_origExecute);
+            Log("2D: DX12 queue hook %s", e ? "ok" : "FAILED");
+            hr = CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void**)&fac);
+        }
+        if (SUCCEEDED(hr) && fac)
+        {
+            DXGI_SWAP_CHAIN_DESC1 d{};
+            d.Width = 64;
+            d.Height = 64;
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            d.BufferCount = 2;
+            d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            hr = fac->CreateSwapChainForHwnd(q, wnd, &d, nullptr, nullptr, &sc);
+            if (SUCCEEDED(hr) && sc) HookSwapChainVtable(sc, true, "DX12");
+            else Log("2D: could not create DX12 dummy swap chain (0x%08lx)", (unsigned long)hr);
+        }
+        if (sc) sc->Release();
+        if (fac) fac->Release();
+        if (q) q->Release();
+        if (dev) dev->Release();
     }
-    else
-    {
-        Log("2D: could not create dummy swap chain (0x%08lx)", (unsigned long)hr);
-    }
-    if (ctx) ctx->Release();
-    if (dev) dev->Release();
-    if (sc) sc->Release();
+#endif
     DestroyWindow(wnd);
 }
 
+#ifdef IC_KOREA
+// Loaded into the game by the tray app (flat screen). Same DLL file as the OpenXR layer,
+// so in VR both share one module and the VR path wins.
+static DWORD WINAPI AttachThread(void*)
+{
+    if (g_dataDir.empty()) InitPaths();
+    Log("---- " IC_PRODUCT " " IC_VERSION " (attached for flat screen) ----");
+    LoadConfig();
+    if (g_session == XR_NULL_HANDLE)
+    {
+        g_cam.focal = g_cfg.startFocal;
+        g_cam.shotsLeft = g_cfg.filmPack;
+    }
+    StartInput();
+    Install2D();
+    return 0;
+}
+extern "C" __declspec(dllexport) DWORD WINAPI InstantCamAttach(void* p) { return AttachThread(p); }
+#endif
+
+#ifndef IC_KOREA
 // Loaded by Saved Games\DCS\Scripts\Hooks\InstantCamHook.lua via require("instantcam").
 // Same DLL file as the OpenXR layer, so in VR both paths share one module and the VR path wins.
 extern "C" __declspec(dllexport) int luaopen_instantcam(void* /*L*/)
@@ -1761,6 +2152,7 @@ extern "C" __declspec(dllexport) int luaopen_instantcam(void* /*L*/)
     Install2D();
     return 0;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Hooked functions
@@ -1770,6 +2162,15 @@ static XrResult XRAPI_CALL L_CreateSession(XrInstance inst, const XrSessionCreat
 {
     XrResult r = g_next.CreateSession(inst, info, session);
     if (XR_FAILED(r)) return r;
+    if (g_r.ok || g_r.failed || g_on12)
+    {
+        // the flat-screen camera may have started first (Korea: attached before VR started) - VR takes over
+        ReleaseBackBuffers();
+        g_r.Shutdown();
+        g_r.failed = false;
+        if (g_on12) { g_on12->Release(); g_on12 = nullptr; }
+        Log("Flat-screen camera handed over to VR");
+    }
     const XrBaseInStructure* p = reinterpret_cast<const XrBaseInStructure*>(info->next);
     while (p)
     {
@@ -1788,9 +2189,38 @@ static XrResult XRAPI_CALL L_CreateSession(XrInstance inst, const XrSessionCreat
             StartTelemetry();
             break;
         }
+        if (p->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR)
+        {
+            // DirectX 12 game: create a D3D11 device on top of the game's D3D12 device and queue
+            auto* b = reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(p);
+            ID3D11Device* dev11 = nullptr;
+            ID3D11DeviceContext* ctx11 = nullptr;
+            IUnknown* queues[1] = {b->queue};
+            HRESULT hr = D3D11On12CreateDevice(b->device, 0, nullptr, 0, queues, 1, 0, &dev11, &ctx11, nullptr);
+            if (SUCCEEDED(hr) && dev11 && SUCCEEDED(dev11->QueryInterface(__uuidof(ID3D11On12Device), (void**)&g_on12)))
+            {
+                g_session = *session;
+                g_device = dev11;  // keeps the reference
+                if (ctx11) ctx11->Release();
+                Log("D3D12 session created (via D3D11On12)");
+                g_cam = CameraState{};
+                g_cam.focal = g_cfg.startFocal;
+                g_cam.shotsLeft = g_cfg.filmPack;
+                g_in.raised = false;
+                StartInput();
+                StartTelemetry();
+            }
+            else
+            {
+                Log("D3D11On12 device creation failed (0x%08lx)", (unsigned long)hr);
+                if (ctx11) ctx11->Release();
+                if (dev11) dev11->Release();
+            }
+            break;
+        }
         p = p->next;
     }
-    if (!g_device) Log("Session is not D3D11 - Instant Cam stays inactive");
+    if (!g_device) Log("Session is not D3D11 or D3D12 - Instant Cam stays inactive");
     return r;
 }
 
@@ -1802,9 +2232,13 @@ static XrResult XRAPI_CALL L_DestroySession(XrSession session)
         {
             std::lock_guard<std::mutex> lk(g_swapMutex);
             for (auto& kv : g_swaps)
+            {
                 for (auto& s : kv.second.srvs) if (s.second) s.second->Release();
+                if (kv.second.wrapped) for (auto*& t : kv.second.images) ReleaseWrapped(t);
+            }
             g_swaps.clear();
         }
+        if (g_on12) { g_on12->Release(); g_on12 = nullptr; }
         if (g_device) { g_device->Release(); g_device = nullptr; }
         g_session = XR_NULL_HANDLE;
         StopInput();
@@ -1848,6 +2282,7 @@ static XrResult XRAPI_CALL L_DestroySwapchain(XrSwapchain sc)
         if (it != g_swaps.end())
         {
             for (auto& s : it->second.srvs) if (s.second) s.second->Release();
+            if (it->second.wrapped) for (auto*& t : it->second.images) ReleaseWrapped(t);
             g_swaps.erase(it);
         }
     }
@@ -1858,6 +2293,21 @@ static XrResult XRAPI_CALL L_EnumerateSwapchainImages(XrSwapchain sc, uint32_t c
                                                      XrSwapchainImageBaseHeader* images)
 {
     XrResult r = g_next.EnumerateSwapchainImages(sc, cap, count, images);
+    if (XR_SUCCEEDED(r) && images && cap > 0 && images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR && g_on12)
+    {
+        std::lock_guard<std::mutex> lk(g_swapMutex);
+        auto it = g_swaps.find(sc);
+        if (it != g_swaps.end() && it->second.color)
+        {
+            auto* d3d = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
+            for (auto*& t : it->second.images) if (it->second.wrapped) ReleaseWrapped(t);
+            it->second.images.clear();
+            for (uint32_t i = 0; i < *count; ++i)
+                it->second.images.push_back(Wrap12(d3d[i].texture, D3D11_BIND_SHADER_RESOURCE,
+                                                   D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET));
+            it->second.wrapped = true;
+        }
+    }
     if (XR_SUCCEEDED(r) && images && cap > 0 && images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR)
     {
         std::lock_guard<std::mutex> lk(g_swapMutex);
@@ -1956,10 +2406,27 @@ static bool IsDcsProcess()
 {
     wchar_t buf[MAX_PATH];
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring exe(buf);
-    exe = exe.substr(exe.find_last_of(L"\\/") + 1);
-    for (auto& c : exe) c = towlower(c);
+    std::wstring full(buf);
+    for (auto& c : full) c = towlower(c);
+    std::wstring exe = full.substr(full.find_last_of(L"\\/") + 1);
+#ifdef IC_KOREA
+    // Korea. IL-2 Series: any program inside the IL2Series install folder except the launcher.
+    // InstantCam.ini [Game] PathContains= can change the folder name to look for.
+    std::wstring want = L"il2series";
+    PWSTR saved = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &saved)))
+    {
+        std::wstring ini = std::wstring(saved) + L"\\" IC_DATA_FOLDER L"\\InstantCam.ini";
+        CoTaskMemFree(saved);
+        wchar_t v[260];
+        GetPrivateProfileStringW(L"Game", L"PathContains", L"", v, 260, ini.c_str());
+        if (v[0]) { want = v; for (auto& c : want) c = towlower(c); }
+    }
+    return full.find(want) != std::wstring::npos && exe != L"launcher.exe" && exe.find(L"crash") == std::wstring::npos &&
+           exe.find(L"update") == std::wstring::npos;
+#else
     return exe.rfind(L"dcs", 0) == 0 && exe.size() > 4 && exe.substr(exe.size() - 4) == L".exe";
+#endif
 }
 
 static XrResult XRAPI_CALL L_CreateApiLayerInstance(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* layerInfo,
@@ -1973,15 +2440,21 @@ static XrResult XRAPI_CALL L_CreateApiLayerInstance(const XrInstanceCreateInfo* 
     if (XR_FAILED(r)) return r;
 
     g_instance = *instance;
-    bool d3d11 = false;
+    bool d3d11 = false, d3d12 = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+    {
         if (strcmp(info->enabledExtensionNames[i], XR_KHR_D3D11_ENABLE_EXTENSION_NAME) == 0) d3d11 = true;
-    g_active = IsDcsProcess() && d3d11;
-    if (IsDcsProcess())
+        if (strcmp(info->enabledExtensionNames[i], XR_KHR_D3D12_ENABLE_EXTENSION_NAME) == 0) d3d12 = true;
+    }
+    bool target = IsDcsProcess();
+    g_active = target && (d3d11 || d3d12);
+    if (target)
     {
         InitPaths();
-        Log("---- DCS Instant Cam " IC_VERSION " ----");
-        Log("App: %s, D3D11: %s", info->applicationInfo.applicationName, d3d11 ? "yes" : "no");
+        Log("---- " IC_PRODUCT " " IC_VERSION " ----");
+        Log("Data folder: %s", card::Narrow(g_dataDir).c_str());
+        Log("App: %s, D3D11: %s, D3D12: %s", info->applicationInfo.applicationName, d3d11 ? "yes" : "no",
+            d3d12 ? "yes" : "no");
     }
     if (!g_active) return r;
 

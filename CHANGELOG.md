@@ -1,5 +1,27 @@
 # Changelog
 
+## Korea Instant Cam v1.0.0 (testing)
+- New edition for Korea. IL-2 Series: VR (OpenXR, DirectX 12) and flat screen (tray app attaches the camera)
+- Captions: PC date/time, your pilot name and note (the game shares no flight data)
+
+## v1.4.5 / Korea 1.0.1
+- The camera now follows the tray app: Exit in the tray menu switches it off in the game within ~2 s,
+  and it comes back when the tray app starts again
+- Tray menu: "Camera on" switch
+- Fix: starting the tray app a second time now opens the caption editor of the running one
+
+## v1.4.4
+- Fix: captions stayed on the PC clock on some PCs because the caption scripts ended up in the wrong
+  Saved Games folder (moved/OneDrive Saved Games, or installed with another Windows account).
+  The tray app now puts them in the right place every time it starts.
+- Tray menu: "Check DCS caption scripts"
+- Log shows where caption data comes from as soon as it arrives
+
+## v1.4.3
+- Captions keep the mission date and time, aircraft and pilot even when a server blocks player export
+  or another tool removed the Export.lua line (read straight from the DCS game hook)
+- Log shows where each photo's caption data came from
+
 ## v1.4.2
 - Installer: optional desktop shortcut (tick box on the Components page)
 

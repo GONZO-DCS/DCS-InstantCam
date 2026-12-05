@@ -2,8 +2,8 @@
 1 ICON "instantcam.ico"
 1 RT_MANIFEST "tray.manifest"
 1 VERSIONINFO
-FILEVERSION 1,4,2,0
-PRODUCTVERSION 1,4,2,0
+FILEVERSION 1,4,5,0
+PRODUCTVERSION 1,4,5,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,8 +11,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "DCS Instant Cam"
       VALUE "ProductName", "DCS Instant Cam"
-      VALUE "FileVersion", "1.4.2"
-      VALUE "ProductVersion", "1.4.2"
+      VALUE "FileVersion", "1.4.5"
+      VALUE "ProductVersion", "1.4.5"
       VALUE "LegalCopyright", "Gonzo, MIT License"
     END
   END
