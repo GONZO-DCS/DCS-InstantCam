@@ -31,7 +31,7 @@
 #define IC_MUTEX L"KoreaInstantCamTray"
 #define IC_HIDDEN L"ICKTrayHidden"
 #else
-#define IC_VERSION L"1.4.5"
+#define IC_VERSION L"1.5.1"
 #define IC_NAME L"DCS Instant Cam"
 #define IC_DATA L"InstantCam"
 #define IC_MUTEX L"DCSInstantCamTray"
@@ -55,6 +55,8 @@ enum
     ID_EDITOR,
     ID_NOTE,
     ID_FOLLOW,
+    ID_MODEL3D,
+    ID_TILT,
     ID_FILM,
     ID_DETAILS,
     ID_SOUND,
@@ -544,6 +546,8 @@ static void ShowMenu()
 #ifdef IC_KOREA
     AppendMenuW(m, chk(IniInt(L"Game", L"Attach", 1) != 0), ID_ATTACH, L"Flat screen: attach camera to the game");
 #endif
+    AppendMenuW(m, chk(IniInt(L"Camera", L"Model3D", 1) != 0), ID_MODEL3D, L"VR: 3D camera model");
+    AppendMenuW(m, chk(IniInt(L"Camera", L"TiltWithHead", 1) != 0), ID_TILT, L"VR: camera tilts with my head");
     AppendMenuW(m, chk(IniInt(L"FlatScreen", L"FollowAim", 1) != 0), ID_FOLLOW, L"Flat screen: camera follows aim");
     AppendMenuW(m, chk(IniInt(L"Camera", L"FilmPack", 10) > 0), ID_FILM, L"Film packs (10 shots)");
     AppendMenuW(m, chk(IniInt(L"Photo", L"CaptionDetails", 0) != 0), ID_DETAILS, L"Caption: altitude, speed, heading line");
@@ -838,7 +842,7 @@ static LRESULT CALLBACK HiddenProc(HWND h, UINT m, WPARAM w, LPARAM l)
         {
             std::wstring v = IniStr(L"Photo", L"Caption");
             if (InputBox(L"My note on new photos",
-                         L"Written at the end of the second line on every new photo, e.g. CAW UK. Leave empty for none.", v))
+                         L"Written at the end of the second line on every new photo, e.g. your squadron name. Leave empty for none.", v))
                 WritePrivateProfileStringW(L"Photo", L"Caption", v.c_str(), g_ini.c_str());
             break;
         }
@@ -862,6 +866,8 @@ static LRESULT CALLBACK HiddenProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_ATTACH: IniSetInt(L"Game", L"Attach", IniInt(L"Game", L"Attach", 1) ? 0 : 1); break;
         case ID_ENABLED: IniSetInt(L"Camera", L"Enabled", IniInt(L"Camera", L"Enabled", 1) ? 0 : 1); break;
         case ID_FOLLOW: IniSetInt(L"FlatScreen", L"FollowAim", IniInt(L"FlatScreen", L"FollowAim", 1) ? 0 : 1); break;
+        case ID_TILT: IniSetInt(L"Camera", L"TiltWithHead", IniInt(L"Camera", L"TiltWithHead", 1) ? 0 : 1); break;
+        case ID_MODEL3D: IniSetInt(L"Camera", L"Model3D", IniInt(L"Camera", L"Model3D", 1) ? 0 : 1); break;
         case ID_FILM: IniSetInt(L"Camera", L"FilmPack", IniInt(L"Camera", L"FilmPack", 10) > 0 ? 0 : 10); break;
         case ID_DETAILS: IniSetInt(L"Photo", L"CaptionDetails", IniInt(L"Photo", L"CaptionDetails", 0) ? 0 : 1); break;
         case ID_SOUND: IniSetInt(L"Camera", L"Sound", IniInt(L"Camera", L"Sound", 1) ? 0 : 1); break;

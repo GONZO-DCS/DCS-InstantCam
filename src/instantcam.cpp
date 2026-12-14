@@ -45,6 +45,7 @@
 
 #include "shader_src.h"
 #include "compose.h"
+#include "mesh3d.h"
 
 #ifdef IC_KOREA
 #define IC_VERSION "1.0.1"
@@ -52,7 +53,7 @@
 #define IC_DATA_FOLDER L"Korea Instant Cam"
 #define IC_TRAY_CLASS L"ICKTrayHidden"
 #else
-#define IC_VERSION "1.4.5"
+#define IC_VERSION "1.5.1"
 #define IC_PRODUCT "DCS Instant Cam"
 #define IC_DATA_FOLDER L"InstantCam"
 #define IC_TRAY_CLASS L"ICTrayHidden"
@@ -142,6 +143,8 @@ struct Config
     int requireTray = 1;        // camera only works while the tray app is running
     std::wstring pilotName;     // used when the game doesn't tell us
     int flatFollow = 1;         // flat screen: 1 = camera follows the aim, 0 = fixed in the corner
+    int followHeadRoll = 1;     // VR: camera tilts with your head
+    int model3d = 1;            // VR: real 3D camera model (0 = flat picture)
     int photoSize = 1536;
     int sound = 1;
     int telemetryPort = 47811;
@@ -188,7 +191,7 @@ static const char* kDefaultIni =
     "[Photo]\r\n"
     "; Photo resolution in pixels (square image area): 1024, 1536 or 2048\r\n"
     "Resolution=1536\r\n"
-    "; Your own note, written at the end of the second caption line, e.g. CAW UK\r\n"
+    "; Your own note, written at the end of the second caption line, e.g. your squadron name\r\n"
     "Caption=\r\n"
     "; 1 = add a third line with altitude, speed and heading\r\n"
     "CaptionDetails=0\r\n"
@@ -254,6 +257,8 @@ static void LoadConfig()
     GetPrivateProfileStringW(L"Photo", L"PilotName", L"", pn, 128, p);
     g_cfg.pilotName = pn;
     g_cfg.flatFollow = GetPrivateProfileIntW(L"FlatScreen", L"FollowAim", 1, p);
+    g_cfg.model3d = GetPrivateProfileIntW(L"Camera", L"Model3D", 1, p);
+    g_cfg.followHeadRoll = GetPrivateProfileIntW(L"Camera", L"TiltWithHead", 1, p);
     g_cfg.telemetryPort = GetPrivateProfileIntW(L"Telemetry", L"Port", 47811, p);
 }
 
@@ -292,6 +297,61 @@ static XrQuaternionf YawPitch(float yaw, float pitch)
     return QMul(QAxis({0, 1, 0}, yaw), QAxis({1, 0, 0}, pitch));
 }
 static V3 ToV3(const XrVector3f& v) { return {v.x, v.y, v.z}; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+// row-major 4x4, column vectors: clip = M * v
+struct M4 { float m[16]; };
+static M4 MMul(const M4& a, const M4& b)
+{
+    M4 r{};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+        {
+            float t = 0;
+            for (int k = 0; k < 4; ++k) t += a.m[i * 4 + k] * b.m[k * 4 + j];
+            r.m[i * 4 + j] = t;
+        }
+    return r;
+}
+static M4 PoseMat(const XrQuaternionf& q, V3 p, float sx, float sy, float sz)
+{
+    V3 c[3] = {QRot(q, {1, 0, 0}) * sx, QRot(q, {0, 1, 0}) * sy, QRot(q, {0, 0, 1}) * sz};
+    M4 r{};
+    for (int j = 0; j < 3; ++j)
+    {
+        r.m[0 * 4 + j] = c[j].x;
+        r.m[1 * 4 + j] = c[j].y;
+        r.m[2 * 4 + j] = c[j].z;
+    }
+    r.m[3] = p.x; r.m[7] = p.y; r.m[11] = p.z; r.m[15] = 1;
+    return r;
+}
+static M4 ViewMat(const XrPosef& eye)
+{
+    V3 c[3] = {QRot(eye.orientation, {1, 0, 0}), QRot(eye.orientation, {0, 1, 0}), QRot(eye.orientation, {0, 0, 1})};
+    V3 p = ToV3(eye.position);
+    M4 r{};
+    for (int i = 0; i < 3; ++i)
+    {
+        r.m[i * 4 + 0] = c[i].x;
+        r.m[i * 4 + 1] = c[i].y;
+        r.m[i * 4 + 2] = c[i].z;
+        r.m[i * 4 + 3] = -Dot(c[i], p);
+    }
+    r.m[15] = 1;
+    return r;
+}
+// D3D clip space (z 0..1) from tangent extents
+static M4 ProjMat(float l, float r_, float u, float d, float n, float f)
+{
+    M4 r{};
+    float w = r_ - l, h = u - d;
+    r.m[0] = 2 / w;  r.m[2] = (r_ + l) / w;
+    r.m[5] = 2 / h;  r.m[6] = (u + d) / h;
+    r.m[10] = -f / (f - n); r.m[11] = -f * n / (f - n);
+    r.m[14] = -1;
+    return r;
+}
 static XrVector3f ToXr(V3 v) { return {v.x, v.y, v.z}; }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1112,7 @@ struct Renderer
 
         if (!CreateCapture(g_cfg.photoSize)) return false;
         LoadBody();
+        Init3D(compile);
         ok = capRtv && capSrv;
         Log("Renderer ready (feature level %x)", (unsigned)fl);
         return ok;
@@ -1221,10 +1282,364 @@ struct Renderer
         return true;
     }
 
+    // ------------------------------------------------------------------
+    // 3D camera (VR): mesh rendered per eye into our own projection layer
+    // ------------------------------------------------------------------
+    struct CB3Data
+    {
+        M4 mvp, model;
+        float eyePos[4], lightDir[4], upDir[4], q0[4];
+    };
+    static constexpr uint32_t S3 = 1536;  // max pixels per eye
+    bool ok3d = false;
+    UINT msaa = 4;
+    ID3D11VertexShader* vs3 = nullptr;
+    ID3D11PixelShader* ps3 = nullptr;
+    ID3D11PixelShader* psRes = nullptr;
+    ID3D11InputLayout* il3 = nullptr;
+    ID3D11Buffer *vb3 = nullptr, *ib3 = nullptr, *vbCard = nullptr, *ibCard = nullptr, *cb3 = nullptr;
+    ID3D11RasterizerState* rs3 = nullptr;
+    ID3D11DepthStencilState* dss3 = nullptr;
+    ID3D11Texture2D *backTex = nullptr, *printOff = nullptr, *msTex = nullptr, *depthTex = nullptr;
+    ID3D11RenderTargetView *backRtv = nullptr, *printRtv = nullptr, *msRtv = nullptr;
+    ID3D11ShaderResourceView *backSrv = nullptr, *printSrv = nullptr, *msSrv = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    QuadTarget proj3;
+
+    bool MakeRT(UINT w, UINT h, ID3D11Texture2D*& t, ID3D11RenderTargetView*& rtv, ID3D11ShaderResourceView*& srv)
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 0;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &t))) return false;
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = td.Format;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev->CreateRenderTargetView(t, &rv, &rtv))) return false;
+        return SUCCEEDED(dev->CreateShaderResourceView(t, nullptr, &srv));
+    }
+
+    void Init3D(PFN_D3DCompile_ compile)
+    {
+        ok3d = false;
+        if (g_on12) { Log("3D camera: not available on D3D12 - using the flat camera"); return; }
+        ID3DBlob *b = nullptr, *err = nullptr;
+        auto comp = [&](const char* entry, const char* target) -> ID3DBlob* {
+            ID3DBlob* out = nullptr;
+            if (FAILED(compile(kShaderSrc, strlen(kShaderSrc), "instantcam.hlsl", nullptr, nullptr, entry, target,
+                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &err)))
+            {
+                Log("3D camera: %s compile failed: %s", entry, err ? (char*)err->GetBufferPointer() : "?");
+                if (err) { err->Release(); err = nullptr; }
+                return nullptr;
+            }
+            if (err) { err->Release(); err = nullptr; }
+            return out;
+        };
+        if (!(b = comp("VS3D", "vs_5_0"))) return;
+        dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs3);
+        D3D11_INPUT_ELEMENT_DESC ied[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        dev->CreateInputLayout(ied, 4, b->GetBufferPointer(), b->GetBufferSize(), &il3);
+        b->Release();
+        if (!(b = comp("PS3D", "ps_5_0"))) return;
+        dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps3);
+        b->Release();
+        if (!(b = comp("PSResolve", "ps_5_0"))) return;
+        dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &psRes);
+        b->Release();
+        if (!vs3 || !ps3 || !psRes || !il3) { Log("3D camera: shader objects failed"); return; }
+
+        auto makeBuf = [&](const void* data, UINT bytes, UINT bind, ID3D11Buffer*& out) {
+            D3D11_BUFFER_DESC bd{};
+            bd.ByteWidth = bytes;
+            bd.Usage = D3D11_USAGE_IMMUTABLE;
+            bd.BindFlags = bind;
+            D3D11_SUBRESOURCE_DATA init{data, 0, 0};
+            return SUCCEEDED(dev->CreateBuffer(&bd, &init, &out));
+        };
+        static const float card[] = {
+            -0.5f, -0.5f, 0, 0, 0, 1, 0, 1, 7,  0.5f, -0.5f, 0, 0, 0, 1, 1, 1, 7,
+            0.5f, 0.5f, 0, 0, 0, 1, 1, 0, 7,   -0.5f, 0.5f, 0, 0, 0, 1, 0, 0, 7};
+        static const uint16_t cardIdx[] = {0, 1, 2, 0, 2, 3};
+        if (!makeBuf(kCamVerts, sizeof(kCamVerts), D3D11_BIND_VERTEX_BUFFER, vb3) ||
+            !makeBuf(kCamIndices, sizeof(kCamIndices), D3D11_BIND_INDEX_BUFFER, ib3) ||
+            !makeBuf(card, sizeof(card), D3D11_BIND_VERTEX_BUFFER, vbCard) ||
+            !makeBuf(cardIdx, sizeof(cardIdx), D3D11_BIND_INDEX_BUFFER, ibCard))
+        { Log("3D camera: mesh buffers failed"); return; }
+
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(CB3Data);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev->CreateBuffer(&bd, nullptr, &cb3))) return;
+
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        rd.MultisampleEnable = TRUE;
+        rd.AntialiasedLineEnable = FALSE;
+        dev->CreateRasterizerState(&rd, &rs3);
+        D3D11_DEPTH_STENCIL_DESC dsd{};
+        dsd.DepthEnable = TRUE;
+        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        dsd.DepthFunc = D3D11_COMPARISON_LESS;
+        dev->CreateDepthStencilState(&dsd, &dss3);
+        if (!rs3 || !dss3) return;
+
+        if (!MakeRT(1536, 1056, backTex, backRtv, backSrv) || !MakeRT(512, 622, printOff, printRtv, printSrv))
+        { Log("3D camera: render targets failed"); return; }
+
+        UINT q = 0;
+        msaa = 4;
+        if (FAILED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, msaa, &q)) || q == 0) msaa = 2;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 2 * S3;
+        td.Height = S3;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        td.SampleDesc.Count = msaa;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &msTex))) { Log("3D camera: MSAA target failed"); return; }
+        dev->CreateRenderTargetView(msTex, nullptr, &msRtv);
+        dev->CreateShaderResourceView(msTex, nullptr, &msSrv);
+        td.Format = DXGI_FORMAT_D32_FLOAT;
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &depthTex))) { Log("3D camera: depth buffer failed"); return; }
+        dev->CreateDepthStencilView(depthTex, nullptr, &dsv);
+        if (!msRtv || !msSrv || !dsv) return;
+        ok3d = true;
+        Log("3D camera ready (%u vertices, %ux MSAA)", kCamVertCount, msaa);
+    }
+
+    void SetCB3(const CB3Data& d)
+    {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx->Map(cb3, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        {
+            memcpy(m.pData, &d, sizeof(d));
+            ctx->Unmap(cb3, 0);
+        }
+    }
+
+    // Renders the camera body (and the print) for both eyes. Fills views[0..1] on success.
+    bool Draw3D(XrSession s, const XrCompositionLayerProjection* proj, const XrQuaternionf& headQ,
+                bool cam, const CBData& camCb, ID3D11ShaderResourceView* eye, ID3D11ShaderResourceView* focus,
+                const XrQuaternionf& camQ, V3 bodyPos, float scale,
+                bool print, const CBData& printCb, ID3D11ShaderResourceView* printSrc,
+                const XrQuaternionf& pq, V3 printPos, float pw, float ph, XrCompositionLayerProjectionView views[2])
+    {
+        if (!proj3.sc && !CreateQuad(s, proj3, 2 * S3, S3)) { ok3d = false; return false; }
+
+        // 1. live camera back + print card into textures
+        if (cam)
+        {
+            CBData c = camCb;
+            c.p3[0] = 1.f;
+            Draw(backRtv, 1536, 1056, c, eye, focus, nullptr);
+            ctx->GenerateMips(backSrv);
+        }
+        if (print)
+        {
+            CBData c = printCb;
+            c.p3[0] = 1.f;
+            Draw(printRtv, 512, 622, c, nullptr, nullptr, printSrc);
+            ctx->GenerateMips(printSrv);
+        }
+
+        // 2. tight per-eye field of view around the camera, at the game's pixel density
+        V3 corners[16];
+        int nc = 0;
+        if (cam)
+            for (int k = 0; k < 8; ++k)
+            {
+                V3 l = {(k & 1) ? 0.091f : -0.091f, (k & 2) ? 0.063f : -0.063f, (k & 4) ? 0.037f : -0.067f};
+                corners[nc++] = bodyPos + QRot(camQ, l * scale);
+            }
+        if (print)
+            for (int k = 0; k < 4; ++k)
+            {
+                V3 l = {(k & 1) ? pw * 0.5f : -pw * 0.5f, (k & 2) ? ph * 0.5f : -ph * 0.5f, 0};
+                corners[nc++] = printPos + QRot(pq, l);
+            }
+        struct EyeBox { float l, r, u, d; uint32_t w, h; };
+        EyeBox box[2];
+        for (int i = 0; i < 2; ++i)
+        {
+            const XrCompositionLayerProjectionView& v = proj->views[i];
+            float el = tanf(v.fov.angleLeft), er = tanf(v.fov.angleRight);
+            float eu = tanf(v.fov.angleUp), ed = tanf(v.fov.angleDown);
+            float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
+            bool behind = false;
+            XrQuaternionf inv = QConj(v.pose.orientation);
+            for (int k = 0; k < nc; ++k)
+            {
+                V3 e = QRot(inv, corners[k] - ToV3(v.pose.position));
+                if (e.z > -0.03f) { behind = true; break; }
+                float tx = e.x / -e.z, ty = e.y / -e.z;
+                mnx = std::min(mnx, tx); mxx = std::max(mxx, tx);
+                mny = std::min(mny, ty); mxy = std::max(mxy, ty);
+            }
+            if (behind) { mnx = el; mxx = er; mny = ed; mxy = eu; }
+            const float pad = 0.03f;
+            float l = std::max(el, mnx - pad), r = std::min(er, mxx + pad);
+            float d = std::max(ed, mny - pad), u = std::min(eu, mxy + pad);
+            if (r - l < 0.01f || u - d < 0.01f)
+            {   // nothing visible in this eye: a tiny empty window in the middle
+                l = (el + er) * 0.5f - 0.005f; r = l + 0.01f;
+                d = (ed + eu) * 0.5f - 0.005f; u = d + 0.01f;
+            }
+            float ppt = (float)std::max(16, v.subImage.imageRect.extent.width) / std::max(0.1f, er - el);
+            float w = (r - l) * ppt, h = (u - d) * ppt;
+            float k = std::min(1.f, std::min((float)S3 / w, (float)S3 / h));
+            box[i] = {l, r, u, d, (uint32_t)std::max(8.f, std::min((float)S3, ceilf(w * k))),
+                      (uint32_t)std::max(8.f, std::min((float)S3, ceilf(h * k)))};
+        }
+
+        // 3. draw the meshes into the MSAA target
+        uint32_t idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (XR_FAILED(g_next.AcquireSwapchainImage(proj3.sc, &ai, &idx))) return false;
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XR_INFINITE_DURATION;
+        if (XR_FAILED(g_next.WaitSwapchainImage(proj3.sc, &wi)))
+        {
+            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            g_next.ReleaseSwapchainImage(proj3.sc, &ri);
+            return false;
+        }
+        bool okImg = idx < proj3.rtvs.size() && proj3.rtvs[idx];
+        if (okImg)
+        {
+            float zero[4] = {0, 0, 0, 0};
+            ctx->ClearRenderTargetView(msRtv, zero);
+            ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.f, 0);
+            ctx->OMSetRenderTargets(1, &msRtv, dsv);
+            ctx->OMSetBlendState(bsPremul, nullptr, 0xffffffff);
+            ctx->OMSetDepthStencilState(dss3, 0);
+            ctx->RSSetState(rs3);
+            ctx->IASetInputLayout(il3);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vs3, nullptr, 0);
+            ctx->PSSetShader(ps3, nullptr, 0);
+            ctx->VSSetConstantBuffers(1, 1, &cb3);
+            ctx->PSSetConstantBuffers(1, 1, &cb3);
+            ctx->PSSetSamplers(0, 1, &samp);
+            ID3D11ShaderResourceView* t1 = printSrv;
+            ID3D11ShaderResourceView* t4 = backSrv;
+            ctx->PSSetShaderResources(1, 1, &t1);
+            ctx->PSSetShaderResources(4, 1, &t4);
+            V3 L = QRot(headQ, {-0.35f, 0.75f, 0.55f});
+            L = L * (1.f / sqrtf(Dot(L, L)));
+            M4 mCam = PoseMat(camQ, bodyPos, scale, scale, scale);
+            M4 mPrint = PoseMat(pq, printPos, pw, ph, 1.f);
+            const UINT stride = 36, offs = 0;
+            for (int i = 0; i < 2; ++i)
+            {
+                const XrCompositionLayerProjectionView& v = proj->views[i];
+                D3D11_VIEWPORT vp{(float)(i * S3), 0, (float)box[i].w, (float)box[i].h, 0, 1};
+                ctx->RSSetViewports(1, &vp);
+                M4 vpM = MMul(ProjMat(box[i].l, box[i].r, box[i].u, box[i].d, 0.05f, 10.f), ViewMat(v.pose));
+                CB3Data d{};
+                d.eyePos[0] = v.pose.position.x; d.eyePos[1] = v.pose.position.y; d.eyePos[2] = v.pose.position.z;
+                d.lightDir[0] = L.x; d.lightDir[1] = L.y; d.lightDir[2] = L.z;
+                d.upDir[1] = 1.f;
+                d.q0[0] = kCamBandY;
+                d.q0[1] = kCamDepth * 0.5f;
+                if (cam)
+                {
+                    d.mvp = MMul(vpM, mCam);
+                    d.model = mCam;
+                    SetCB3(d);
+                    ctx->IASetVertexBuffers(0, 1, &vb3, &stride, &offs);
+                    ctx->IASetIndexBuffer(ib3, DXGI_FORMAT_R16_UINT, 0);
+                    ctx->DrawIndexed(kCamIndexCount, 0, 0);
+                }
+                if (print)
+                {
+                    d.mvp = MMul(vpM, mPrint);
+                    d.model = mPrint;
+                    SetCB3(d);
+                    ctx->IASetVertexBuffers(0, 1, &vbCard, &stride, &offs);
+                    ctx->IASetIndexBuffer(ibCard, DXGI_FORMAT_R16_UINT, 0);
+                    ctx->DrawIndexed(6, 0, 0);
+                }
+            }
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            ctx->PSSetShaderResources(1, 1, &nullSrv);
+            ctx->PSSetShaderResources(4, 1, &nullSrv);
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+
+            // 4. resolve into the runtime's swapchain image
+            CB3Data d{};
+            d.q0[2] = proj3.outLinear ? 1.f : 0.f;
+            d.q0[3] = (float)msaa;
+            SetCB3(d);
+            ID3D11RenderTargetView* out = proj3.rtvs[idx];
+            ctx->OMSetRenderTargets(1, &out, nullptr);
+            ctx->OMSetBlendState(bs, nullptr, 0xffffffff);
+            ctx->OMSetDepthStencilState(dss, 0);
+            ctx->RSSetState(rs);
+            ctx->IASetInputLayout(nullptr);
+            ctx->VSSetShader(vs, nullptr, 0);
+            ctx->PSSetShader(psRes, nullptr, 0);
+            ctx->PSSetConstantBuffers(1, 1, &cb3);
+            ctx->PSSetShaderResources(5, 1, &msSrv);
+            for (int i = 0; i < 2; ++i)
+            {
+                D3D11_VIEWPORT vp{(float)(i * S3), 0, (float)box[i].w, (float)box[i].h, 0, 1};
+                ctx->RSSetViewports(1, &vp);
+                ctx->Draw(3, 0);
+            }
+            ctx->PSSetShaderResources(5, 1, &nullSrv);
+            ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        }
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        g_next.ReleaseSwapchainImage(proj3.sc, &ri);
+        if (!okImg) return false;
+
+        for (int i = 0; i < 2; ++i)
+        {
+            views[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            views[i].pose = proj->views[i].pose;
+            views[i].fov.angleLeft = atanf(box[i].l);
+            views[i].fov.angleRight = atanf(box[i].r);
+            views[i].fov.angleUp = atanf(box[i].u);
+            views[i].fov.angleDown = atanf(box[i].d);
+            views[i].subImage.swapchain = proj3.sc;
+            views[i].subImage.imageRect = {{(int32_t)(i * S3), 0}, {(int32_t)box[i].w, (int32_t)box[i].h}};
+            views[i].subImage.imageArrayIndex = 0;
+        }
+        return true;
+    }
+
     void Shutdown()
     {
         DestroyQuad(camQ);
         DestroyQuad(printQ);
+        DestroyQuad(proj3);
+#define REL(x) if (x) { x->Release(); x = nullptr; }
+        REL(vs3) REL(ps3) REL(psRes) REL(il3) REL(vb3) REL(ib3) REL(vbCard) REL(ibCard) REL(cb3) REL(rs3) REL(dss3)
+        REL(backRtv) REL(backSrv) REL(backTex) REL(printRtv) REL(printSrv) REL(printOff)
+        REL(msRtv) REL(msSrv) REL(msTex) REL(dsv) REL(depthTex)
+#undef REL
+        ok3d = false;
 #define REL(x) if (x) { x->Release(); x = nullptr; }
         REL(cardSrv) REL(cardTex) REL(sceneSrv) REL(sceneTex) REL(bsPremul) REL(bodySrv) REL(bodyTex) REL(capRtv) REL(capSrv) REL(capTex) REL(staging) REL(cb) REL(samp) REL(rs) REL(bs) REL(dss)
         REL(vs) REL(ps) REL(state) REL(ctx1) REL(ctx) REL(dev1) REL(dev)
@@ -1244,6 +1659,8 @@ struct CameraState
 {
     bool wasRaised = false;
     float yaw = 0, pitch = 0;
+    float roll = 0;      // follows the head tilt
+    double rollTime = 0;
     float focal = 35.f;
     float raise = 0;  // 0..1 animation
     int shotsLeft = 10;
@@ -1555,7 +1972,17 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
 
     // camera pose
     float e = g_cam.raise * g_cam.raise * (3 - 2 * g_cam.raise);
-    XrQuaternionf camQ = YawPitch(g_cam.yaw, g_cam.pitch);
+    // roll: the camera tilts with your head, like a camera held up to your face
+    {
+        V3 r = QRot(headQ, {1, 0, 0});
+        float target = asinf(std::max(-1.f, std::min(1.f, r.y)));
+        if (!g_cfg.followHeadRoll) target = 0;
+        float dt = g_cam.rollTime > 0 ? (float)std::min(0.1, now - g_cam.rollTime) : 1.f;
+        g_cam.rollTime = now;
+        if (fi.justRaised) g_cam.roll = target;
+        else g_cam.roll += (target - g_cam.roll) * std::min(1.f, dt * 15.f);  // light smoothing
+    }
+    XrQuaternionf camQ = QMul(YawPitch(g_cam.yaw, g_cam.pitch), QAxis({0, 0, 1}, g_cam.roll));
     V3 offset = {0, -g_cfg.drop - (1 - e) * 0.25f, -g_cfg.distance};
     V3 camPos = headPos + QRot(camQ, offset);
     float camW = g_cfg.cameraWidth, camH = camW * 704.f / 1024.f;
@@ -1577,7 +2004,66 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
     cb.p0[2] = g_cam.flashUntil > now ? (float)((g_cam.flashUntil - now) / 0.15) : 0.f;
 
     bool showCam = g_cam.raise > 0.001f;
-    if (showCam && g_r.CreateQuad(g_session, g_r.camQ, 1536, 1056))
+
+    // print state (shared by the 3D and the flat path)
+    bool printOn = false;
+    float slide = 0;
+    CBData pcb = cb;
+    if (g_cam.printActive)
+    {
+        double t = now - g_cam.printStart;
+        double total = g_cfg.printSeconds;
+        if (t > total)
+            g_cam.printActive = false;
+        else
+        {
+            printOn = true;
+            slide = (float)std::min(1.0, t / 0.8);
+            slide = 1 - (1 - slide) * (1 - slide);
+            pcb.p0[3] = 2;
+            pcb.p1[2] = (float)std::max(0.0, std::min(1.0, (t - 0.8) / 4.5));
+            pcb.p3[1] = (float)std::min(1.0, std::max(0.0, (total - t) / 0.5));
+            g_r.UpdateCard();
+            pcb.p4[1] = g_r.cardFresh ? 1.f : 0.f;
+        }
+    }
+    ID3D11ShaderResourceView* printSrc = g_r.cardFresh ? g_r.cardSrv : g_r.capSrv;
+    const float pw = 0.088f, ph = 0.107f;
+
+    // real 3D camera (stereo projection layer)
+    bool done3d = false;
+    if (g_cfg.model3d && g_r.ok3d && proj->viewCount == 2 && (showCam || printOn))
+    {
+        static XrCompositionLayerProjection layer3;
+        static XrCompositionLayerProjectionView views3[2];
+        float sc = camW / 0.18f;
+        V3 bodyPos = camPos + QRot(camQ, {0, 0, -kCamDepth * 0.5f * sc});
+        CBData c = cb;
+        c.p0[3] = 0;
+        const XrQuaternionf& pq = g_cam.printBase.orientation;
+        V3 base = ToV3(g_cam.printBase.position);
+        // the print rises out of the slot on top of the camera
+        float yoff = (camH * 0.5f - ph * 0.5f - 0.004f * sc) + slide * (ph + 0.008f * sc);
+        V3 ppos = base + QRot(pq, {0, yoff, -0.013f * sc});
+        done3d = g_r.Draw3D(g_session, proj, headQ, showCam, c, eyeSrv, focusSrv, camQ, bodyPos, sc, printOn, pcb,
+                            printSrc, pq, ppos, pw, ph, views3);
+        if (done3d)
+        {
+            layer3 = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+            layer3.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            layer3.space = proj->space;
+            layer3.viewCount = 2;
+            layer3.views = views3;
+            extra.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer3));
+        }
+        else
+        {
+            static int fails = 0;
+            if (++fails == 30) { Log("3D camera keeps failing - switching to the flat camera"); g_r.ok3d = false; }
+        }
+    }
+
+    if (!done3d && showCam && g_r.CreateQuad(g_session, g_r.camQ, 1536, 1056))
     {
         CBData c = cb;
         c.p0[3] = 0;
@@ -1595,42 +2081,24 @@ static void UpdateCamera(const XrFrameEndInfo* info, std::vector<const XrComposi
         }
     }
 
-    if (g_cam.printActive)
+    if (!done3d && printOn && g_r.CreateQuad(g_session, g_r.printQ, 512, 622))
     {
-        double t = now - g_cam.printStart;
-        double total = g_cfg.printSeconds;
-        if (t > total)
+        const XrQuaternionf& pq = g_cam.printBase.orientation;
+        V3 base = ToV3(g_cam.printBase.position);
+        V3 up = QRot(pq, {0, 1, 0});
+        V3 back = QRot(pq, {0, 0, 1});
+        V3 pos = base + up * ((camH * 0.5f + ph * 0.5f + 0.01f) * slide) + back * 0.01f;
+        if (g_r.DrawQuad(g_r.printQ, pcb, nullptr, nullptr, printSrc))
         {
-            g_cam.printActive = false;
-        }
-        else if (g_r.CreateQuad(g_session, g_r.printQ, 512, 622))
-        {
-            float slide = (float)std::min(1.0, t / 0.8);
-            slide = 1 - (1 - slide) * (1 - slide);
-            float pw = 0.088f, ph = 0.107f;
-            const XrQuaternionf& pq = g_cam.printBase.orientation;
-            V3 base = ToV3(g_cam.printBase.position);
-            V3 up = QRot(pq, {0, 1, 0});
-            V3 back = QRot(pq, {0, 0, 1});
-            V3 pos = base + up * ((camH * 0.5f + ph * 0.5f + 0.01f) * slide) + back * 0.01f;
-            CBData c = cb;
-            c.p0[3] = 2;
-            c.p1[2] = (float)std::max(0.0, std::min(1.0, (t - 0.8) / 4.5));
-            c.p3[1] = (float)std::min(1.0, std::max(0.0, (total - t) / 0.5));
-            g_r.UpdateCard();
-            c.p4[1] = g_r.cardFresh ? 1.f : 0.f;
-            if (g_r.DrawQuad(g_r.printQ, c, nullptr, nullptr, g_r.cardFresh ? g_r.cardSrv : g_r.capSrv))
-            {
-                printLayer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-                printLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                printLayer.space = proj->space;
-                printLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                printLayer.subImage.swapchain = g_r.printQ.sc;
-                printLayer.subImage.imageRect = {{0, 0}, {(int32_t)g_r.printQ.w, (int32_t)g_r.printQ.h}};
-                printLayer.pose = XrPosef{pq, ToXr(pos)};
-                printLayer.size = {pw, ph};
-                extra.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&printLayer));
-            }
+            printLayer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            printLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            printLayer.space = proj->space;
+            printLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            printLayer.subImage.swapchain = g_r.printQ.sc;
+            printLayer.subImage.imageRect = {{0, 0}, {(int32_t)g_r.printQ.w, (int32_t)g_r.printQ.h}};
+            printLayer.pose = XrPosef{pq, ToXr(pos)};
+            printLayer.size = {pw, ph};
+            extra.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&printLayer));
         }
     }
 

@@ -356,3 +356,149 @@ float4 PS(VSOut i) : SV_Target
     // premultiplied alpha output
     return float4(encodeOut(o.rgb) * o.a, o.a);
 }
+
+// ---------------------------------------------------------------------------
+// 3D camera (VR): mesh pass + MSAA resolve
+// ---------------------------------------------------------------------------
+cbuffer CB3 : register(b1)
+{
+    row_major float4x4 mvp;    // object -> clip
+    row_major float4x4 model;  // object -> world
+    float4 eyePos;             // world
+    float4 lightDir;           // world, towards the light
+    float4 upDir;              // world up
+    float4 q0;                 // bandY, backZ, outputIsLinear, msaa samples
+};
+Texture2D           backTex : register(t4);
+Texture2DMS<float4> msTex   : register(t5);
+
+struct V3In
+{
+    float3 pos : POSITION;
+    float3 nrm : NORMAL;
+    float2 uv  : TEXCOORD0;
+    float  mat : TEXCOORD1;
+};
+struct V3Out
+{
+    float4 pos : SV_Position;
+    float3 op  : TEXCOORD0;
+    float3 on  : TEXCOORD1;
+    float3 wn  : TEXCOORD2;
+    float3 wp  : TEXCOORD3;
+    float2 uv  : TEXCOORD4;
+    nointerpolation float mat : TEXCOORD5;
+};
+
+V3Out VS3D(V3In i)
+{
+    V3Out o;
+    o.pos = mul(mvp, float4(i.pos, 1.0));
+    o.wp = mul(model, float4(i.pos, 1.0)).xyz;
+    o.wn = mul((float3x3)model, i.nrm);
+    o.op = i.pos;
+    o.on = i.nrm;
+    o.uv = i.uv;
+    o.mat = i.mat;
+    return o;
+}
+
+float hash3(float3 p) { return frac(sin(dot(p, float3(127.1, 311.7, 74.7))) * 43758.5453); }
+float vnoise3(float3 p)
+{
+    float3 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = lerp(hash3(i), hash3(i + float3(1, 0, 0)), f.x);
+    float b = lerp(hash3(i + float3(0, 1, 0)), hash3(i + float3(1, 1, 0)), f.x);
+    float c = lerp(hash3(i + float3(0, 0, 1)), hash3(i + float3(1, 0, 1)), f.x);
+    float d = lerp(hash3(i + float3(0, 1, 1)), hash3(i + float3(1, 1, 1)), f.x);
+    return lerp(lerp(a, b, f.y), lerp(c, d, f.y), f.z);
+}
+float3 env3(float3 d)
+{
+    float h = dot(d, upDir.xyz);
+    float e = 0.06 + 0.75 * pow(saturate((h + 0.25) / 0.9), 1.5);
+    float hb = (h - 0.55) / 0.08;
+    e += 0.9 * exp(-hb * hb);
+    return e * float3(0.95, 0.97, 1.0);
+}
+float3 lin(float3 c) { return pow(c, 2.2); }
+
+float4 PS3D(V3Out i) : SV_Target
+{
+    int m = (int)(i.mat + 0.5);
+    // sample outside any branch (gradients)
+    float4 cardS = printTex.Sample(samp, i.uv);
+    float4 backS = backTex.Sample(samp, i.uv);
+    if (m == 7)  // print card (already premultiplied, linear)
+        return cardS;
+
+    float3 n = normalize(i.wn);
+    float3 V = normalize(eyePos.xyz - i.wp);
+    if (dot(n, V) < 0.0) n = -n;  // two-sided safety
+    float3 L = lightDir.xyz;
+    float3 Hh = normalize(L + V);
+    float ndl = saturate(dot(n, L)), ndh = saturate(dot(n, Hh)), ndv = saturate(dot(n, V));
+    float3 Rv = reflect(-V, n);
+    float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    float3 chrome = env3(Rv) * 0.85 * lin(float3(0.85, 0.86, 0.88));
+    float diff = 0.50 + 0.65 * ndl;
+    float3 c;
+
+    if (m == 0)  // back with the live artwork
+    {
+        c = backS.rgb + chrome * (1.0 - backS.a);
+    }
+    else if (m == 1)  // body shell
+    {
+        float g = vnoise3(i.op * 900.0);
+        float y = i.op.y, z = i.op.z;
+        if (y > q0.x)
+            c = lin(float3(0.60, 0.60, 0.59)) * (0.97 + 0.06 * g) * diff + 0.10 * pow(ndh, 30.0);
+        else
+            c = lin(float3(0.045, 0.045, 0.048)) * (0.6 + 0.8 * g) * diff + (0.05 + 0.05 * g) * pow(ndh, 12.0);
+        if (abs(y - q0.x) < 0.0007 || z > q0.y - 0.0030)
+            c = chrome + 0.6 * pow(ndh, 80.0);
+        if (i.on.y > 0.8 && abs(i.op.x) < 0.047 && abs(z - (q0.y - 0.013)) < 0.0016)
+            c = float3(0.004, 0.004, 0.004);  // print slot on top
+    }
+    else if (m == 2)  // chrome
+    {
+        c = chrome + 0.6 * pow(ndh, 80.0);
+    }
+    else if (m == 3)  // lens glass with coating
+    {
+        float r2 = dot(i.uv, i.uv);
+        float3 coat = float3(0.10 + 0.25 * i.uv.x, 0.05 + 0.20 * r2, 0.25 - 0.10 * i.uv.y) * 0.25;
+        c = 0.006 + coat * saturate(1.0 - r2) + env3(Rv) * (0.08 + fres) * 0.6 + 1.2 * pow(ndh, 200.0);
+        if (r2 > 0.80) c *= 0.4;
+    }
+    else if (m == 4)  // flash window
+    {
+        float rib = 0.75 + 0.25 * abs(sin(i.uv.y * 3.14159 * 6.0));
+        c = lin(float3(0.86, 0.87, 0.85)) * rib * diff + 0.3 * pow(ndh, 40.0);
+    }
+    else if (m == 6)  // ribbed focus ring
+    {
+        float rib = abs(sin(i.uv.x * 3.14159 * 90.0));
+        c = lin(float3(0.06, 0.06, 0.062)) * (0.45 + 0.9 * rib) * diff + 0.08 * rib * pow(ndh, 25.0);
+    }
+    else  // black plastic
+    {
+        c = lin(float3(0.05, 0.05, 0.052)) * diff + 0.12 * pow(ndh, 40.0);
+    }
+    return float4(c, 1.0);
+}
+
+// MSAA resolve into the runtime's swapchain image (premultiplied alpha)
+float4 PSResolve(VSOut i) : SV_Target
+{
+    int2 p = int2(i.pos.xy);
+    int n = (int)(q0.w + 0.5);
+    float4 s = 0;
+    for (int k = 0; k < n; ++k) s += msTex.Load(p, k);
+    s /= (float)max(n, 1);
+    if (q0.z > 0.5) return s;
+    float3 u = s.rgb / max(s.a, 1e-4);
+    return float4(pow(saturate(u), 1.0 / 2.2) * s.a, s.a);
+}

@@ -29,17 +29,6 @@ $CXX -std=c++17 -O2 -s -Wall -municode -mwindows -o pkg/InstantCam.exe src/tray.
   -static -static-libgcc -static-libstdc++ \
   -lole32 -loleaut32 -lshell32 -luuid -lwindowscodecs -lgdi32 -luser32 -lcomctl32 -ladvapi32
 
-# Korea. IL-2 Series edition
-$CXX -std=c++17 -O2 -s -Wall -Wno-unused-function -DIC_KOREA -shared \
-  -Ithird_party/OpenXR-SDK/include -o korea/instantcam_korea.dll src/instantcam.cpp \
-  -static -static-libgcc -static-libstdc++ \
-  -ld3d11 -ld3d12 -ldxgi -lws2_32 -lwinmm -lole32 -loleaut32 -lshell32 -luuid -lwindowscodecs -lgdi32 -luser32
-x86_64-w64-mingw32-windres res/tray_korea.rc -O coff -o res/tray_korea.res
-$CXX -std=c++17 -O2 -s -Wall -DIC_KOREA -municode -mwindows -o korea/KoreaInstantCam.exe src/tray.cpp res/tray_korea.res \
-  -static -static-libgcc -static-libstdc++ \
-  -lole32 -loleaut32 -lshell32 -luuid -lwindowscodecs -lgdi32 -luser32 -lcomctl32 -ladvapi32
-
 mkdir -p dist
 makensis -V2 installer.nsi
-makensis -V2 installer_korea.nsi
 echo "Built: $(ls dist/*.exe)"

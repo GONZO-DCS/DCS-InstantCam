@@ -1,10 +1,21 @@
 # Changelog
 
-## Korea Instant Cam v1.0.0 (testing)
-- New edition for Korea. IL-2 Series: VR (OpenXR, DirectX 12) and flat screen (tray app attaches the camera)
-- Captions: PC date/time, your pilot name and note (the game shares no flight data)
+## v1.5.1
+- VR: the camera now tilts with your head instead of staying level, so in a bank it lines up with
+  the cockpit when you lean with the jet - and the photo tilts the same way
+- Tray menu: "VR: camera tilts with my head" (off = always level, like before)
 
-## v1.4.5 / Korea 1.0.1
+## v1.5.0
+- VR: the camera is now a real 3D model (body, lens barrel, flash, viewfinder, chrome trim) with the
+  live screen on the back; turn it and you see the sides and the lens
+- VR: the print rises out of a slot on top of the camera
+- Tray menu: "VR: 3D camera model" (off = the flat camera picture from earlier versions)
+- Flat screen is unchanged
+
+## v1.4.6
+- Wording: example texts in the app now say "your squadron name"
+
+## v1.4.5
 - The camera now follows the tray app: Exit in the tray menu switches it off in the game within ~2 s,
   and it comes back when the tray app starts again
 - Tray menu: "Camera on" switch

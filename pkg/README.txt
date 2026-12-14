@@ -1,4 +1,4 @@
-DCS INSTANT CAM v1.4.5
+DCS INSTANT CAM v1.5.1
 A handheld instant camera for DCS World, in VR and on a flat screen, for every aircraft.
 =====================================================================
 
@@ -18,7 +18,12 @@ REQUIREMENTS
     focus area when the camera points where you are looking.
 
 HOW IT LOOKS
-  VR: you hold the camera in front of you, with a live screen on the back.
+  VR: you hold a real 3D camera in front of you - lens, flash, chrome trim -
+  with a live screen on the back. Turn it and you see the sides and the
+  lens. The print rises out of the slot on top. The camera tilts with your
+  head, like one held up to your face (tray menu > "VR: camera tilts with
+  my head" keeps it always level).
+  (Tray menu > "VR: 3D camera model" switches back to the flat picture.)
   Flat screen: you hold the camera up in front of what you want to shoot -
   it follows the mouse, and its screen shows exactly what the photo will
   capture. (Set FollowAim=0 in InstantCam.ini to keep the camera in the
@@ -56,7 +61,7 @@ TRAY MENU
   DCS Instant Cam starts with Windows and sits in the tray (camera icon by
   the clock). Right-click it to:
   - open the photos folder or the caption editor
-  - set your note for new photos (e.g. CAW UK)
+  - set your note for new photos (e.g. your squadron name)
   - switch follow-aim, film packs, the extra caption line and the sound
   - choose the photo resolution (1024 / 1536 / 2048)
   - turn "Start with Windows" on or off
